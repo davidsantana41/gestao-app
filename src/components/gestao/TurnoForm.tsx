@@ -23,19 +23,21 @@ function reduzir(form: TurnoFormulario, acao: Acao): TurnoFormulario {
 
 export default function TurnoForm({ dados, original, onSalvar, onCancelar, onComando, bloquearEnvio }: {
   dados: DadosPersistidos; original?: Lancamento; onSalvar: (item: Lancamento, base: DadosPersistidos) => void; onCancelar: () => void;
-  onComando?: (form: TurnoFormulario, base: DadosPersistidos) => void; bloquearEnvio?: boolean;
+  onComando?: (form: TurnoFormulario, base: DadosPersistidos) => Promise<boolean>; bloquearEnvio?: boolean;
 }) {
   const [rascunho, dispatch] = useReducer(reduzir, undefined, () => novoFormulario(dados.reservasDiarias, original));
   const [base] = useState(() => structuredClone(dados));
   const baseComando = useRef<DadosPersistidos>(null);
   const [erro, setErro] = useState('');
+  const [processando, setProcessando] = useState(false);
   const form = rascunho;
   const contagemPorId = new Map<string, number>();
   for (const reserva of form.reservas) contagemPorId.set(reserva.id, (contagemPorId.get(reserva.id) ?? 0) + 1);
   const idsDuplicados = new Set([...contagemPorId].filter(([, quantidade]) => quantidade > 1).map(([id]) => id));
   const conta = calcularTurno(form, dados.custosFixos, original);
   const campo = (nome: Exclude<keyof TurnoFormulario, 'reservas'>, valor: string) => dispatch({ tipo: 'campo', campo: nome, valor });
-  const salvar = (event: React.FormEvent) => {
+  const salvar = async (event: React.FormEvent) => {
+    if (processando || bloquearEnvio) return;
     event.preventDefault();
     setErro('');
     if (idsDuplicados.size) { setErro('Há reservas com identificadores repetidos no cadastro. Revise essas reservas antes de salvar para preservar os vínculos existentes.'); return; }
@@ -45,7 +47,11 @@ export default function TurnoForm({ dados, original, onSalvar, onCancelar, onCom
       setErro('Preencha o faturamento, o combustível ou uma reserva para salvar.'); return;
     }
     if (!original && dados.historico.some(h => h.tipo === 'turno' && h.data === form.data.split('-').reverse().join('/')) && !window.confirm('Já existe um turno nessa data. Deseja adicionar outro?')) return;
-    if (onComando) onComando(form, original ? base : baseComando.current ?? dados);
+    if (onComando) {
+      setProcessando(true);
+      try { await onComando(form, original ? base : baseComando.current ?? dados); }
+      finally { setProcessando(false); }
+    }
     else onSalvar(criarTurno(form, dados.custosFixos, original?.id ?? crypto.randomUUID(), original), base);
   };
   return <form onSubmit={salvar} onChangeCapture={() => { if (onComando) baseComando.current ??= dados; }} className="turno-grid">
@@ -98,7 +104,7 @@ export default function TurnoForm({ dados, original, onSalvar, onCancelar, onCom
         <div className="saldo" data-saldo={sinalSaldo(conta.liquido)}><span>{onComando ? 'Saldo estimado do turno' : 'Saldo líquido do turno'}</span><strong data-testid="saldo-turno">{moeda(conta.liquido)}</strong></div>
         <p className="nota">Custos mensais divididos por {conta.dias} dias de trabalho. Reserva de acidente: R$ 0,038 × KM total.</p>
         {erro && <p role="alert" className="mensagem erro">{erro}</p>}
-        <button type="submit" className="botao primario largo" disabled={bloquearEnvio || idsDuplicados.size > 0}>{original ? 'Salvar alterações' : 'Salvar turno'}</button>
+        <button type="submit" className="botao primario largo" disabled={bloquearEnvio || processando || idsDuplicados.size > 0} aria-busy={processando}>{processando ? 'Salvando turno…' : original ? 'Salvar alterações' : 'Salvar turno'}</button>
         {original && <button type="button" className="botao secundario largo" onClick={onCancelar}>Cancelar edição</button>}
       </section>
     </aside>

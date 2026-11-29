@@ -216,7 +216,7 @@ function PainelMotorista({ uid, email, readOnly = false, viewerUid, sharing, esp
         const resumoVersao = resumir(versao.historico);
         return <div key={String(nome)}><h3>{String(nome)}</h3><p>{versao.historico.length} lançamentos</p><p>Saldo principal: <strong data-saldo={sinalSaldo(resumoVersao.liquido)}>{moeda(resumoVersao.liquido)}</strong></p></div>;
       })}</div><p>As duas cópias serão guardadas neste navegador antes da troca. A quantidade de lançamentos não indica qual versão é mais recente. Você também pode exportar um backup dos dados em uso.</p>{storage.geracaoAnterior && <p className="mensagem aviso">Esta cópia pertence a uma geração anterior à reinicialização. Exporte-a se precisar consultar os registros antigos. Ela não pode substituir os dados atuais.</p>}<div className="acoes"><button type="button" className="botao primario" disabled={storage.geracaoAnterior} onClick={() => escolher('local')}>Usar dados deste navegador</button><button type="button" className="botao secundario" onClick={() => escolher('nuvem')}>Usar dados da nuvem</button></div></section>}
-      {mensagem && <p role={financeiro ? 'alert' : 'status'} className={`mensagem ${financeiro ? 'erro' : 'sucesso'}`}>{mensagem}</p>}
+      {mensagem && <p role={mensagem.includes('sucesso') || mensagem.startsWith('Alterações salvas') ? 'status' : financeiro ? 'alert' : 'status'} className={`mensagem ${mensagem.includes('sucesso') || mensagem.startsWith('Alterações salvas') || !financeiro ? 'sucesso' : 'erro'}`}>{mensagem}</p>}
 
       <section id="pagina-visao-geral" className="app-page" tabIndex={-1} hidden={secao !== 'visao-geral'} aria-labelledby="titulo-visao-geral">
         <div className="boas-vindas"><div><p className="sobretitulo">GESTÃO DO MOTORISTA</p><h1 id="titulo-visao-geral">Visão geral</h1><p>{readOnly ? 'Resumo do espaço em modo somente visualização.' : 'Acompanhe seus resultados e acesse as principais tarefas.'}</p></div></div>
@@ -231,15 +231,21 @@ function PainelMotorista({ uid, email, readOnly = false, viewerUid, sharing, esp
       <section id="pagina-turno" className="app-page pilha" tabIndex={-1} hidden={secao !== 'turno'} aria-labelledby="titulo-turno">
         <div className="boas-vindas"><div><p className="sobretitulo">GESTÃO DO MOTORISTA</p><h1 id="titulo-turno">Registrar turno</h1><p>Lançamento, abastecimento, quilometragem e reservas do turno.</p></div></div>
                 {!readOnly && <TurnoForm key={`${editando?.id || 'novo'}-${formVersao}-${financeiro ? 'servico' : dados._sync?.generation ?? 0}`} dados={dados} original={editando} bloquearEnvio={bloquearEnvio}
-          onComando={financeiro && ((form, base) => {
-            void registrar(base, () => ({
+          onComando={financeiro && (async (form, base) => {
+            const salvo = await registrar(base, () => ({
               tipo: 'turno', ...(editando && { lancamentoId: editando.id }), data: form.data,
               faturamentoCentavos: paraCentavos(form.faturamento), combustivelCentavos: paraCentavos(form.combustivel),
               litrosCentesimos: paraCentavos(form.litros), kmTrabalhadoCentesimos: paraCentavos(form.kmTrabalhado),
               kmTotalCentesimos: paraCentavos(form.kmTotal), reserva1Centavos: paraCentavos(form.reserva1),
               reserva2Centavos: paraCentavos(form.reserva2),
               reservas: form.reservas.map(reserva => ({ id: reserva.id, nome: reserva.nome, valorCentavos: paraCentavos(reserva.valor) })),
-            })).then(salvo => { if (salvo) { setEditando(undefined); setFormVersao(v => v + 1); } });
+            }));
+            if (salvo) {
+              setMensagem(editando ? 'Alterações salvas no turno original.' : 'Turno registrado com sucesso');
+              setEditando(undefined);
+              setFormVersao(v => v + 1);
+            }
+            return salvo;
           })}
           onCancelar={() => { setEditando(undefined); setFormVersao(v => v + 1); }} onSalvar={(item, base) => {
           const salvo = storage?.atualizar(d => {
