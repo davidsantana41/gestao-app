@@ -109,6 +109,7 @@ const etapasDiagnosticoTurno = new Set([
   'request-start', 'request-no-response', 'server-response', 'operation-unconfirmed',
   'blocked-writing-suspended', 'blocked-offline', 'blocked-service-checking',
   'blocked-service-unavailable', 'blocked-operation-in-progress', 'blocked-other',
+  'blocked-duplicate-identifiers',
 ]);
 
 export async function registrarDiagnosticoTurnoReal(authorization: string | undefined, entrada: unknown) {

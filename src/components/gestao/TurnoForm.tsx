@@ -44,6 +44,9 @@ export default function TurnoForm({ dados, original, onSalvar, onCancelar, onCom
   useEffect(() => {
     if (bloqueioDiagnostico) void diagnosticoRef.current?.(crypto.randomUUID(), bloqueioDiagnostico).catch(() => {});
   }, [bloqueioDiagnostico]);
+  useEffect(() => {
+    if (idsDuplicados.size) void diagnosticoRef.current?.(crypto.randomUUID(), 'blocked-duplicate-identifiers').catch(() => {});
+  }, [idsDuplicados.size]);
   const campo = (nome: Exclude<keyof TurnoFormulario, 'reservas'>, valor: string) => dispatch({ tipo: 'campo', campo: nome, valor });
   const registrarEtapa = (etapa: string) => {
     if (!onDiagnostico) return;
