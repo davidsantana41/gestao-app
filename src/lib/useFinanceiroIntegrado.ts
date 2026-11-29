@@ -240,7 +240,8 @@ export function useFinanceiroIntegrado(identidade: SessaoFinanceiraLocal | Sessa
   const podeSalvar = estadoGravacao.podeSalvar;
   const motivoBloqueio = estadoGravacao.motivo;
 
-  async function registrar(base: DadosPersistidos, alteracao: Record<string, unknown>) {
+  async function registrar(base: DadosPersistidos, alteracao: Record<string, unknown>, tentativaTurno?: string,
+    diagnosticar?: (tentativa: string, etapa: string) => Promise<void>) {
     const sync = base._sync;
     if (!podeSalvar || !sync) return false;
     if (navigator.onLine && conectada) {
@@ -260,10 +261,12 @@ export function useFinanceiroIntegrado(identidade: SessaoFinanceiraLocal | Sessa
           const destino = real ? `/api/financeiro?espaco=${encodeURIComponent(espacoId)}` : `/espacos/${encodeURIComponent(espacoId)}/comandos`;
           resposta = await fetch(destino, {
             method: 'POST', credentials: 'omit', redirect: 'error', cache: 'no-store', signal: AbortSignal.timeout(12_000),
-            headers: { 'Content-Type': 'application/json', Authorization: `Bearer ${token}`, 'X-Appcar-Conta-Fila': uid },
+            headers: { 'Content-Type': 'application/json', Authorization: `Bearer ${token}`, 'X-Appcar-Conta-Fila': uid,
+              ...(real && tentativaTurno && { 'X-Appcar-Turno-Attempt': tentativaTurno }) },
             body: JSON.stringify({ operacaoId: comando.operacaoId, geracao: comando.geracao, revisao: comando.revisao, alteracao }),
           });
         } catch {
+          if (tentativaTurno) void diagnosticar?.(tentativaTurno, 'request-no-response').catch(() => {});
           try { if (await consultarOperacaoPendente()) return true; } catch { setServicoDisponivel(false); }
           throw new Error('Não foi possível confirmar a resposta do servidor. A mesma operação foi preservada para uma tentativa segura; não inicie outra até conferir os dados.');
         }

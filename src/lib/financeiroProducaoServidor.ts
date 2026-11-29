@@ -103,6 +103,26 @@ async function autenticarRequisicao(cabecalho: string | undefined) {
   } catch { throw new ErroServico(401, 'Sessão inválida ou revogada.'); }
 }
 
+const etapasDiagnosticoTurno = new Set([
+  'click', 'native-validation-blocked', 'submit', 'blocked', 'duplicate-reservation',
+  'empty-reservation-name', 'invalid-kilometers', 'empty-turn', 'duplicate-date-canceled',
+  'request-start', 'request-no-response', 'server-response', 'operation-unconfirmed',
+  'blocked-writing-suspended', 'blocked-offline', 'blocked-service-checking',
+  'blocked-service-unavailable', 'blocked-operation-in-progress', 'blocked-other',
+]);
+
+export async function registrarDiagnosticoTurnoReal(authorization: string | undefined, entrada: unknown) {
+  await autenticarRequisicao(authorization);
+  if (!entrada || typeof entrada !== 'object' || Array.isArray(entrada)) throw new ErroServico(400, 'Diagnóstico inválido.');
+  const evento = entrada as Record<string, unknown>;
+  if (Object.keys(evento).length !== 2 || !uuidFinanceiro.test(String(evento.tentativa))
+      || typeof evento.etapa !== 'string' || !etapasDiagnosticoTurno.has(evento.etapa)) {
+    throw new ErroServico(400, 'Diagnóstico inválido.');
+  }
+  console.info('[diagnostico-turno]', { tentativa: evento.tentativa, etapa: evento.etapa });
+  return { registrado: true };
+}
+
 function uidValido(uid: string) {
   return /^[A-Za-z0-9_-]{1,128}$/.test(uid);
 }

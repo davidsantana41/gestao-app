@@ -1,6 +1,6 @@
 'use client';
 
-import { useReducer, useRef, useState } from 'react';
+import { useEffect, useReducer, useRef, useState } from 'react';
 import { calcularTurno, criarTurno, decimal, moeda, novoFormulario, numero, type DadosPersistidos, type Lancamento, type TurnoFormulario } from '@/lib/gestao';
 import { Campo, Valor } from './Campo';
 import { sinalSaldo } from './saldo';
@@ -21,13 +21,18 @@ function reduzir(form: TurnoFormulario, acao: Acao): TurnoFormulario {
   }
 }
 
-export default function TurnoForm({ dados, original, onSalvar, onCancelar, onComando, bloquearEnvio }: {
+export default function TurnoForm({ dados, original, onSalvar, onCancelar, onComando, onDiagnostico, bloquearEnvio, bloqueioDiagnostico }: {
   dados: DadosPersistidos; original?: Lancamento; onSalvar: (item: Lancamento, base: DadosPersistidos) => void; onCancelar: () => void;
-  onComando?: (form: TurnoFormulario, base: DadosPersistidos) => Promise<boolean>; bloquearEnvio?: boolean;
+  onComando?: (form: TurnoFormulario, base: DadosPersistidos, tentativa: string) => Promise<boolean>;
+  onDiagnostico?: (tentativa: string, etapa: string) => Promise<void>;
+  bloquearEnvio?: boolean; bloqueioDiagnostico?: string;
 }) {
   const [rascunho, dispatch] = useReducer(reduzir, undefined, () => novoFormulario(dados.reservasDiarias, original));
   const [base] = useState(() => structuredClone(dados));
   const baseComando = useRef<DadosPersistidos>(null);
+  const diagnosticoRef = useRef(onDiagnostico);
+  const tentativaAtual = useRef<string | null>(null);
+  const processamentoAtivo = useRef(false);
   const [erro, setErro] = useState('');
   const [processando, setProcessando] = useState(false);
   const form = rascunho;
@@ -35,26 +40,44 @@ export default function TurnoForm({ dados, original, onSalvar, onCancelar, onCom
   for (const reserva of form.reservas) contagemPorId.set(reserva.id, (contagemPorId.get(reserva.id) ?? 0) + 1);
   const idsDuplicados = new Set([...contagemPorId].filter(([, quantidade]) => quantidade > 1).map(([id]) => id));
   const conta = calcularTurno(form, dados.custosFixos, original);
+  useEffect(() => { diagnosticoRef.current = onDiagnostico; }, [onDiagnostico]);
+  useEffect(() => {
+    if (bloqueioDiagnostico) void diagnosticoRef.current?.(crypto.randomUUID(), bloqueioDiagnostico).catch(() => {});
+  }, [bloqueioDiagnostico]);
   const campo = (nome: Exclude<keyof TurnoFormulario, 'reservas'>, valor: string) => dispatch({ tipo: 'campo', campo: nome, valor });
+  const registrarEtapa = (etapa: string) => {
+    if (!onDiagnostico) return;
+    const tentativa = tentativaAtual.current ??= crypto.randomUUID();
+    void onDiagnostico(tentativa, etapa).catch(() => {});
+  };
   const salvar = async (event: React.FormEvent) => {
-    if (processando || bloquearEnvio) return;
     event.preventDefault();
+    if (processamentoAtivo.current || processando) { registrarEtapa('blocked'); return; }
+    tentativaAtual.current ??= crypto.randomUUID();
+    registrarEtapa('submit');
+    if (bloquearEnvio) { registrarEtapa('blocked'); tentativaAtual.current = null; return; }
     setErro('');
-    if (idsDuplicados.size) { setErro('Há reservas com identificadores repetidos no cadastro. Revise essas reservas antes de salvar para preservar os vínculos existentes.'); return; }
-    if (form.reservas.some(r => !r.nome.trim())) { setErro('Dê um nome a cada reserva ou remova as que não deseja salvar.'); return; }
-    if (numero(form.kmTotal) < numero(form.kmTrabalhado)) { setErro('O KM total deve ser maior ou igual ao KM trabalhado.'); return; }
+    if (idsDuplicados.size) { registrarEtapa('duplicate-reservation'); tentativaAtual.current = null; setErro('Há reservas com identificadores repetidos no cadastro. Revise essas reservas antes de salvar para preservar os vínculos existentes.'); return; }
+    if (form.reservas.some(r => !r.nome.trim())) { registrarEtapa('empty-reservation-name'); tentativaAtual.current = null; setErro('Dê um nome a cada reserva ou remova as que não deseja salvar.'); return; }
+    if (numero(form.kmTotal) < numero(form.kmTrabalhado)) { registrarEtapa('invalid-kilometers'); tentativaAtual.current = null; setErro('O KM total deve ser maior ou igual ao KM trabalhado.'); return; }
     if (!numero(form.faturamento) && !numero(form.combustivel) && !conta.totalReservas && !conta.acidente && !conta.reserva1 && !conta.reserva2) {
+      registrarEtapa('empty-turn');
+      tentativaAtual.current = null;
       setErro('Preencha o faturamento, o combustível ou uma reserva para salvar.'); return;
     }
-    if (!original && dados.historico.some(h => h.tipo === 'turno' && h.data === form.data.split('-').reverse().join('/')) && !window.confirm('Já existe um turno nessa data. Deseja adicionar outro?')) return;
+    if (!original && dados.historico.some(h => h.tipo === 'turno' && h.data === form.data.split('-').reverse().join('/')) && !window.confirm('Já existe um turno nessa data. Deseja adicionar outro?')) { registrarEtapa('duplicate-date-canceled'); tentativaAtual.current = null; return; }
     if (onComando) {
+      processamentoAtivo.current = true;
       setProcessando(true);
-      try { await onComando(form, original ? base : baseComando.current ?? dados); }
-      finally { setProcessando(false); }
+      registrarEtapa('request-start');
+      try {
+        const confirmado = await onComando(form, original ? base : baseComando.current ?? dados, tentativaAtual.current!);
+        if (!confirmado) registrarEtapa('operation-unconfirmed');
+      } finally { processamentoAtivo.current = false; tentativaAtual.current = null; setProcessando(false); }
     }
     else onSalvar(criarTurno(form, dados.custosFixos, original?.id ?? crypto.randomUUID(), original), base);
   };
-  return <form onSubmit={salvar} onChangeCapture={() => { if (onComando) baseComando.current ??= dados; }} className="turno-grid">
+  return <form onSubmit={salvar} onInvalidCapture={() => { registrarEtapa('native-validation-blocked'); tentativaAtual.current = null; }} onChangeCapture={() => { if (onComando) baseComando.current ??= dados; }} className="turno-grid">
     <div className="pilha">
       <section className="painel">
         <div className="titulo-linha"><div><p className="sobretitulo">SEU TRABALHO</p><h2>{original ? 'Editar turno' : 'Registrar turno'}</h2></div><span className="selo">{original ? 'Edição' : 'Novo'}</span></div>
@@ -104,7 +127,7 @@ export default function TurnoForm({ dados, original, onSalvar, onCancelar, onCom
         <div className="saldo" data-saldo={sinalSaldo(conta.liquido)}><span>{onComando ? 'Saldo estimado do turno' : 'Saldo líquido do turno'}</span><strong data-testid="saldo-turno">{moeda(conta.liquido)}</strong></div>
         <p className="nota">Custos mensais divididos por {conta.dias} dias de trabalho. Reserva de acidente: R$ 0,038 × KM total.</p>
         {erro && <p role="alert" className="mensagem erro">{erro}</p>}
-        <button type="submit" className="botao primario largo" disabled={bloquearEnvio || processando || idsDuplicados.size > 0} aria-busy={processando}>{processando ? 'Salvando turno…' : original ? 'Salvar alterações' : 'Salvar turno'}</button>
+        <button type="submit" onClick={() => registrarEtapa('click')} className="botao primario largo" disabled={bloquearEnvio || processando || idsDuplicados.size > 0} aria-busy={processando}>{processando ? 'Salvando turno…' : original ? 'Salvar alterações' : 'Salvar turno'}</button>
         {original && <button type="button" className="botao secundario largo" onClick={onCancelar}>Cancelar edição</button>}
       </section>
     </aside>

@@ -139,10 +139,29 @@ function PainelMotorista({ uid, email, readOnly = false, viewerUid, sharing, esp
     const saldos = calcularSaldosFinanceiros(dados.historico,
       relatorioCaixinhas?.caixinhas.every(caixa => caixa.saldoAtestado) ? relatorioCaixinhas.totalSaldoCentavos : null);
   const bloquearEnvio = Boolean(financeiro && !financeiro.podeSalvar);
+  const bloqueioDiagnostico = financeiro?.producao && !financeiro.podeSalvar
+    ? !financeiro.gravavel ? 'blocked-writing-suspended'
+      : !financeiro.conectada ? 'blocked-offline'
+        : financeiro.servicoDisponivel === null ? 'blocked-service-checking'
+          : financeiro.servicoDisponivel === false ? 'blocked-service-unavailable'
+            : financeiro.ocupado ? 'blocked-operation-in-progress' : 'blocked-other'
+    : undefined;
   const paraCentavos = (valor: string) => reaisParaCentavos(numero(valor));
-  const registrar = async (base: typeof dados, criarComando: () => Record<string, unknown>) => {
+  const diagnosticarTurno = financeiro?.producao ? async (tentativa: string, etapa: string) => {
+    try {
+      const token = await tokenFinanceiro(viewerUid ?? uid);
+      if (!token) return;
+      await fetch('/api/financeiro/diagnostico', {
+        method: 'POST', credentials: 'omit', redirect: 'error', cache: 'no-store', signal: AbortSignal.timeout(5000),
+        headers: { 'Content-Type': 'application/json', Authorization: `Bearer ${token}` },
+        body: JSON.stringify({ tentativa, etapa }),
+      });
+    } catch { /* Diagnóstico temporário não interfere no salvamento. */ }
+  } : undefined;
+  const registrar = async (base: typeof dados, criarComando: () => Record<string, unknown>, tentativa?: string) => {
     setMensagem('');
-    try { return await financeiro?.registrar(base, criarComando()) ?? false; }
+    try { return await financeiro?.registrar(base, criarComando(), tentativa,
+      tentativa && diagnosticarTurno ? etapa => diagnosticarTurno(tentativa, etapa) : undefined) ?? false; }
     catch (erro) { setMensagem(erro instanceof Error ? erro.message : 'Confira os valores da operação.'); return false; }
   };
   const editar = (item: Lancamento) => { setEditando(item); setFormVersao(v => v + 1); navegar('turno'); setMensagem(''); window.scrollTo({ top: 0, behavior: window.matchMedia('(prefers-reduced-motion: reduce)').matches ? 'instant' : 'smooth' }); };
@@ -230,8 +249,8 @@ function PainelMotorista({ uid, email, readOnly = false, viewerUid, sharing, esp
 
       <section id="pagina-turno" className="app-page pilha" tabIndex={-1} hidden={secao !== 'turno'} aria-labelledby="titulo-turno">
         <div className="boas-vindas"><div><p className="sobretitulo">GESTÃO DO MOTORISTA</p><h1 id="titulo-turno">Registrar turno</h1><p>Lançamento, abastecimento, quilometragem e reservas do turno.</p></div></div>
-                {!readOnly && <TurnoForm key={`${editando?.id || 'novo'}-${formVersao}-${financeiro ? 'servico' : dados._sync?.generation ?? 0}`} dados={dados} original={editando} bloquearEnvio={bloquearEnvio}
-          onComando={financeiro && (async (form, base) => {
+                {!readOnly && <TurnoForm key={`${editando?.id || 'novo'}-${formVersao}-${financeiro ? 'servico' : dados._sync?.generation ?? 0}`} dados={dados} original={editando} bloquearEnvio={bloquearEnvio} bloqueioDiagnostico={bloqueioDiagnostico} onDiagnostico={diagnosticarTurno}
+          onComando={financeiro && (async (form, base, tentativa) => {
             const salvo = await registrar(base, () => ({
               tipo: 'turno', ...(editando && { lancamentoId: editando.id }), data: form.data,
               faturamentoCentavos: paraCentavos(form.faturamento), combustivelCentavos: paraCentavos(form.combustivel),
@@ -239,7 +258,7 @@ function PainelMotorista({ uid, email, readOnly = false, viewerUid, sharing, esp
               kmTotalCentesimos: paraCentavos(form.kmTotal), reserva1Centavos: paraCentavos(form.reserva1),
               reserva2Centavos: paraCentavos(form.reserva2),
               reservas: form.reservas.map(reserva => ({ id: reserva.id, nome: reserva.nome, valorCentavos: paraCentavos(reserva.valor) })),
-            }));
+            }), tentativa);
             if (salvo) {
               setMensagem(editando ? 'Alterações salvas no turno original.' : 'Turno registrado com sucesso');
               setEditando(undefined);
