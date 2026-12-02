@@ -1,6 +1,6 @@
 'use client';
 
-import { useEffect, useRef, useState } from 'react';
+import { useEffect, useRef, useState, useSyncExternalStore } from 'react';
 import { abrirFilaFinanceiraOffline, geracoesDaFila, type ItemFilaFinanceira } from './filaFinanceiraOffline';
 import { decidirEstadoGravacao } from './estadoGravacaoFinanceira';
 import type { DadosPersistidos } from './gestao';
@@ -18,6 +18,24 @@ type Fila = Awaited<ReturnType<typeof abrirFilaFinanceiraOffline>>;
 type FilaAberta = { geracao: number; fila: Fila };
 type ComandoDiretoPendente = { operacaoId: string; geracao: number; revisao: number; assinatura: string; statusVerificado: boolean };
 
+function assinarConectividade(notificar: () => void) {
+  if (typeof window === 'undefined') return () => {};
+  window.addEventListener('online', notificar);
+  window.addEventListener('offline', notificar);
+  return () => {
+    window.removeEventListener('online', notificar);
+    window.removeEventListener('offline', notificar);
+  };
+}
+
+function obterConectividade() {
+  return typeof navigator !== 'undefined' && navigator.onLine;
+}
+
+function obterConectividadeNoServidor() {
+  return false;
+}
+
 export function useFinanceiroIntegrado(identidade: SessaoFinanceiraLocal | SessaoFinanceiraReal) {
   const { uid, espacoId } = identidade;
   const real = 'obterToken' in identidade ? identidade : undefined;
@@ -27,7 +45,7 @@ export function useFinanceiroIntegrado(identidade: SessaoFinanceiraLocal | Sessa
   const [geracoes, setGeracoes] = useState<number[]>([]);
   const [geracoesConferidas, setGeracoesConferidas] = useState<number[]>([]);
   const [filaLocalVerificada, setFilaLocalVerificada] = useState(false);
-  const [conectada, setConectada] = useState(false);
+  const conectada = useSyncExternalStore(assinarConectividade, obterConectividade, obterConectividadeNoServidor);
   const [servicoDisponivel, setServicoDisponivel] = useState<boolean | null>(null);
   const [sincronizando, setSincronizando] = useState(true);
   const [aberta, setAberta] = useState<number>();
@@ -175,25 +193,19 @@ export function useFinanceiroIntegrado(identidade: SessaoFinanceiraLocal | Sessa
   }
 
   useEffect(() => {
-    // eslint-disable-next-line react-hooks/set-state-in-effect
     void consultar().catch(falha => setErro((falha as Error).message));
-    setConectada(navigator.onLine);
     if (!real?.readOnly) void geracoesDaFila(uid, espacoId).then(atuais => {
       setGeracoes(atuais);
       setFilaLocalVerificada(true);
     }).catch(() => {
       setErro('Não foi possível verificar operações antigas deste dispositivo.');
     });
-    else setFilaLocalVerificada(true);
     const online = () => {
-      setConectada(true);
       if (fila.current) tentarEnvio();
       else if (comandoDiretoPendente.current) void consultarOperacaoPendente().then(confirmada => { if (!confirmada) void atualizar(); }).catch(() => { setServicoDisponivel(false); });
       else void atualizar();
     };
-    const offline = () => setConectada(false);
     window.addEventListener('online', online);
-    window.addEventListener('offline', offline);
     const sincronizarVisivel = () => {
       if (!document.hidden && navigator.onLine && !operando.current && Date.now() - ultimaConsulta.current >= 25_000) {
         if (comandoDiretoPendente.current) void consultarOperacaoPendente().then(confirmada => { if (!confirmada) void atualizar(); }).catch(() => { setServicoDisponivel(false); });
@@ -204,7 +216,6 @@ export function useFinanceiroIntegrado(identidade: SessaoFinanceiraLocal | Sessa
     document.addEventListener('visibilitychange', sincronizarVisivel);
     return () => {
       window.removeEventListener('online', online);
-      window.removeEventListener('offline', offline);
       document.removeEventListener('visibilitychange', sincronizarVisivel);
       window.clearInterval(intervalo);
       fila.current?.fila.bloquear();
@@ -232,10 +243,11 @@ export function useFinanceiroIntegrado(identidade: SessaoFinanceiraLocal | Sessa
   const aguardandoLeitura = Boolean(revisaoConfirmada && versao?.generation === revisaoConfirmada.geracao
     && versao.revision < revisaoConfirmada.revisao);
   const temPendenciasFila = itens.some(item => item.estado === 'pendente' || item.estado === 'enviando');
-  const bloqueiaFilaLegada = !filaLocalVerificada || geracoes.some(g => !geracoesConferidas.includes(g))
+  const filaLocalVerificadaAtual = Boolean(real?.readOnly) || filaLocalVerificada;
+  const bloqueiaFilaLegada = !filaLocalVerificadaAtual || geracoes.some(g => !geracoesConferidas.includes(g))
     || temPendenciasFila;
   const estadoGravacao = decidirEstadoGravacao({ gravavel, somenteLeitura: Boolean(real?.readOnly), ocupado,
-    aguardandoLeitura, conectada, servicoDisponivel, filaLegadaVerificada: filaLocalVerificada,
+    aguardandoLeitura, conectada, servicoDisponivel, filaLegadaVerificada: filaLocalVerificadaAtual,
     filaLegadaBloqueia: bloqueiaFilaLegada });
   const podeSalvar = estadoGravacao.podeSalvar;
   const motivoBloqueio = estadoGravacao.motivo;

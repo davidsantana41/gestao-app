@@ -39,7 +39,7 @@ export default function TurnoForm({ dados, original, onSalvar, onCancelar, onCom
   const contagemPorId = new Map<string, number>();
   for (const reserva of form.reservas) contagemPorId.set(reserva.id, (contagemPorId.get(reserva.id) ?? 0) + 1);
   const idsDuplicados = new Set([...contagemPorId].filter(([, quantidade]) => quantidade > 1).map(([id]) => id));
-  const conta = calcularTurno(form, dados.custosFixos, original);
+  const conta = calcularTurno(form, dados.custosFixos, original, dados.historico);
   useEffect(() => { diagnosticoRef.current = onDiagnostico; }, [onDiagnostico]);
   useEffect(() => {
     if (bloqueioDiagnostico) void diagnosticoRef.current?.(crypto.randomUUID(), bloqueioDiagnostico).catch(() => {});
@@ -78,7 +78,7 @@ export default function TurnoForm({ dados, original, onSalvar, onCancelar, onCom
         if (!confirmado) registrarEtapa('operation-unconfirmed');
       } finally { processamentoAtivo.current = false; tentativaAtual.current = null; setProcessando(false); }
     }
-    else onSalvar(criarTurno(form, dados.custosFixos, original?.id ?? crypto.randomUUID(), original), base);
+    else onSalvar(criarTurno(form, dados.custosFixos, original?.id ?? crypto.randomUUID(), original, dados.historico), base);
   };
   return <form onSubmit={salvar} onInvalidCapture={() => { registrarEtapa('native-validation-blocked'); tentativaAtual.current = null; }} onChangeCapture={() => { if (onComando) baseComando.current ??= dados; }} className="turno-grid">
     <div className="pilha">
@@ -117,7 +117,7 @@ export default function TurnoForm({ dados, original, onSalvar, onCancelar, onCom
       <section className="painel">
         <p className="sobretitulo">EM TEMPO REAL</p><h2>Resumo do turno</h2>
         <dl className="detalhes" aria-live="polite">
-          <div><dt>Faturamento bruto</dt><dd>{moeda(numero(form.faturamento))}</dd></div>
+          <div><dt>Faturamento bruto</dt><dd>{moeda(conta.faturamento)}</dd></div>
           <div><dt>Combustível</dt><dd>{moeda(conta.combustivel)}</dd></div>
           <div><dt>{dados.nomeReserva3}</dt><dd>{moeda(conta.acidente)}</dd></div>
           {conta.reservas.map(r => <div key={r.id} data-testid="resumo-reserva"><dt>{r.nome || 'Nova reserva — preencha o nome'}</dt><dd>{moeda(r.valor)}</dd></div>)}

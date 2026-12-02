@@ -506,6 +506,53 @@ test('edição deriva os totais e conserva rateio, nome histórico e modelo vige
   assert.equal((await ler(evento(cmd.operacaoId))).lancamentoId, historico.id);
 });
 
+test('grava litros em milésimos no Firestore e reenvio do turno não duplica saldo nem recibo', async () => {
+  const custosFixos = [
+    { id: 'prestacao', nome: 'Prestação do carro', valorMensal: 2879.37 },
+    { id: 'ipva', nome: 'IPVA', valorMensal: 110.89 },
+    { id: 'seguro', nome: 'Seguro', valorMensal: 236.73 },
+  ];
+  await setDoc(financeiro(), { ...base, custosFixos, historico: [], _sync: { generation: 0, revision: 1 } });
+  await Promise.all(custosFixos.map(custo => {
+    const id = `fixo:${custo.id}`;
+    return setDoc(catalogo(id), { id, estado: 'ativa' });
+  }));
+  const cmd = comando({
+    tipo: 'turno', data: '2026-12-01', faturamentoCentavos: 46511, combustivelCentavos: 11002,
+    litrosMilesimos: 25647, kmTrabalhadoCentesimos: 24000, kmTotalCentesimos: 25360,
+    reserva1Centavos: 0, reserva2Centavos: 0,
+    reservas: [{ id: reservaId, nome: 'Nome atual', valorCentavos: 2500 }],
+  });
+  assert.equal((await enviar(cmd)).status, 200);
+  const antesDoReenvio = await ler(financeiro());
+  const turno = antesDoReenvio.historico.find(item => item.id === cmd.operacaoId);
+  assert.equal(turno.litros, 25.647);
+  assert.equal(turno.kmTrabalhado, 240);
+  assert.equal(turno.kmTotal, 253.6);
+  assert.equal(turno.reservaAcidente, 9.64);
+  assert.deepEqual(turno.detalheCustosFixosDia, { prestacao: 110.75, ipva: 4.27, seguro: 9.11 });
+  assert.equal(turno.totalDespesas, 268.79);
+  assert.equal(turno.liquido, 196.32);
+
+  const reenvio = await enviar(cmd);
+  assert.equal(reenvio.status, 200);
+  assert.equal(reenvio.corpo.repetida, true);
+  const depoisDoReenvio = await ler(financeiro());
+  assert.equal(depoisDoReenvio._sync.revision, antesDoReenvio._sync.revision);
+  assert.equal(depoisDoReenvio.historico.filter(item => item.id === cmd.operacaoId).length, 1);
+  assert.equal((await ler(evento(cmd.operacaoId))).revisao, 2);
+
+  const saida = comando({ tipo: 'retirada', data: '2026-12-01', descricao: 'Saída KELENN',
+    origem: 'principal', valorCentavos: 5000 }, 2);
+  assert.equal((await enviar(saida)).status, 200);
+  const final = await ler(financeiro());
+  const resumo = resumir(final.historico);
+  assert.equal(resumo.despesas, 318.79);
+  assert.equal(resumo.liquido, 146.32);
+  assert.equal(final.historico.length, 2);
+  assert.equal((await ler(evento(saida.operacaoId))).revisao, 3);
+});
+
 test('alteração de custos e exclusão verificam o catálogo e gravam auditoria', async () => {
   const alterar = { tipo: 'custos-fixos', itens: [{ id: 'custo', nome: 'Novo custo', valorMensalCentavos: 6900 }] };
   const cmdCustos = comando(alterar);

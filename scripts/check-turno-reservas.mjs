@@ -1,8 +1,10 @@
 import assert from 'node:assert/strict';
 import { test } from 'node:test';
 import { confirmarComando } from '../src/lib/executorFinanceiroServidor.ts';
-import { dadosPadrao, resumir } from '../src/lib/gestao.ts';
-import { uuidFinanceiro } from '../src/lib/comandoFinanceiro.ts';
+import { calcularTurno, dadosPadrao, resumir } from '../src/lib/gestao.ts';
+import { lerComandoFinanceiro, uuidFinanceiro } from '../src/lib/comandoFinanceiro.ts';
+import { arredondarDecimalParaUnidades, arredondarReaisParaCentavos, reaisParaCentavos } from '../src/lib/centavosFinanceiros.ts';
+import { saldoVerificavelEmCentavos } from '../src/lib/integridadeCaixinhas.ts';
 
 const uid = 'motorista-teste';
 const espacoId = '00000000-0000-4000-8000-000000000001';
@@ -13,11 +15,13 @@ const uuidReservaB = '22222222-2222-4222-8222-222222222222';
 const uuidOperacaoA = 'aaaaaaaa-aaaa-4aaa-8aaa-aaaaaaaaaaaa';
 const uuidOperacaoB = 'bbbbbbbb-bbbb-4bbb-8bbb-bbbbbbbbbbbb';
 const uuidOperacaoC = 'cccccccc-cccc-4ccc-8ccc-cccccccccccc';
+const uuidOperacaoD = 'dddddddd-dddd-4ddd-8ddd-dddddddddddd';
+const uuidOperacaoE = 'eeeeeeee-eeee-4eee-8eee-eeeeeeeeeeee';
 
-function bancoTeste() {
-  const base = { ...dadosPadrao(), reservasDiarias: [], historico: [], _sync: { generation: 0, revision: 1 } };
+function bancoTeste(custosFixos = dadosPadrao().custosFixos) {
+  const base = { ...dadosPadrao(), custosFixos, reservasDiarias: [], historico: [], _sync: { generation: 0, revision: 1 } };
   const documentos = new Map([
-    [espaco, { proprietarioUid: uid, comandosFinanceiros: true, operacoesFinanceiras: ['turno'] }],
+    [espaco, { proprietarioUid: uid, comandosFinanceiros: true, operacoesFinanceiras: ['turno', 'retirada'] }],
     [financeiro, base],
   ]);
   for (const custo of base.custosFixos) {
@@ -143,4 +147,85 @@ test('IDs repetidos no comando e IDs históricos reutilizados como novos cadastr
     /identidade permanente disponível/,
   );
   assert.equal(banco.documentos.get(financeiro).historico.length, 1, 'A operação recusada não altera o histórico.');
+});
+
+test('salva o cenário de 01/12/2026 em centavos, preserva litros e mantém os totais idênticos às movimentações', async () => {
+  const custos = [
+    { id: 'prestacao', nome: 'Prestação do carro', valorMensal: 2879.37 },
+    { id: 'ipva', nome: 'IPVA', valorMensal: 110.89 },
+    { id: 'seguro', nome: 'Seguro', valorMensal: 236.73 },
+  ];
+  const banco = bancoTeste(custos);
+  const form = {
+    data: '2026-12-01', faturamento: '465,11', combustivel: '110,02', litros: '25,647',
+    kmTrabalhado: '240,00', kmTotal: '253,60', reserva1: '0', reserva2: '0',
+    reservas: [
+      { id: uuidReservaA, nome: 'Reserva', valor: '25,00' },
+      { id: uuidReservaB, nome: 'Reserva adicional', valor: '0,00' },
+    ],
+  };
+
+  assert.throws(() => reaisParaCentavos(25.647), /Valor monetário inválido ou fracionário/,
+    'A conversão antiga de dinheiro rejeitava os litros informados no chamado.');
+  assert.equal(arredondarDecimalParaUnidades(25.647, 3), 25647);
+  assert.equal(arredondarReaisParaCentavos(0.005), 1, 'Entradas monetárias são arredondadas só na geração do lançamento.');
+
+  const previa = calcularTurno(form, custos);
+  assert.deepEqual(previa.detalheFixos, { prestacao: 110.75, ipva: 4.27, seguro: 9.11 });
+  assert.equal(previa.acidente, 9.64);
+  assert.equal(previa.despesas, 268.79);
+  assert.equal(previa.liquido, 196.32);
+  assert.equal(previa.litros, 25.647);
+
+  const turno = {
+    operacaoId: uuidOperacaoD, geracao: 0, revisao: 1,
+    alteracao: {
+      tipo: 'turno', data: '2026-12-01', faturamentoCentavos: 46511, combustivelCentavos: 11002,
+      litrosMilesimos: 25647, kmTrabalhadoCentesimos: 24000, kmTotalCentesimos: 25360,
+      reserva1Centavos: 0, reserva2Centavos: 0,
+      reservas: [
+        { id: uuidReservaA, nome: 'Reserva', valorCentavos: 2500 },
+        { id: uuidReservaB, nome: 'Reserva adicional', valorCentavos: 0 },
+      ],
+    },
+  };
+  const decodificado = lerComandoFinanceiro(turno);
+  assert.equal(decodificado.form.litros, '25.647');
+  assert.equal(decodificado.form.kmTrabalhado, '240');
+  assert.equal(decodificado.form.kmTotal, '253.6');
+
+  await salvar(banco, turno);
+  const gravado = banco.documentos.get(financeiro);
+  const item = gravado.historico[0];
+  assert.equal(item.faturamentoBruto, 465.11);
+  assert.equal(item.combustivel, 110.02);
+  assert.equal(item.litros, 25.647);
+  assert.equal(item.kmTrabalhado, 240);
+  assert.equal(item.kmTotal, 253.6);
+  assert.equal(item.reservaAcidente, 9.64);
+  assert.equal(item.custosFixosDia, 124.13);
+  assert.equal(item.totalDespesas, 268.79);
+  assert.equal(item.liquido, 196.32);
+  const individuais = [item.combustivel, item.reservaAcidente, item.custosFixosDia,
+    item.reservaFevereiro, item.reservaInvestimento,
+    ...(item.reservasDiariasDia ?? []).map(reserva => reserva.valor), ...(item.saidas ?? []).map(saida => saida.valor)];
+  assert.equal(individuais.map(reaisParaCentavos).reduce((total, valor) => total + valor, 0), reaisParaCentavos(item.totalDespesas));
+  assert.equal(saldoVerificavelEmCentavos(gravado, `diaria:${uuidReservaA}`), 2500);
+  assert.equal(saldoVerificavelEmCentavos(gravado, `diaria:${uuidReservaB}`), 0);
+  assert.equal(saldoVerificavelEmCentavos(gravado, 'fixo:prestacao'), 11075);
+  assert.equal(saldoVerificavelEmCentavos(gravado, 'fixo:ipva'), 427);
+  assert.equal(saldoVerificavelEmCentavos(gravado, 'fixo:seguro'), 911);
+
+  const saidaKelenn = {
+    operacaoId: uuidOperacaoE, geracao: 0, revisao: 2,
+    alteracao: { tipo: 'retirada', data: '2026-12-01', descricao: 'Saída KELENN', origem: 'principal', valorCentavos: 5000 },
+  };
+  await salvar(banco, saidaKelenn);
+  const resumo = resumir(banco.documentos.get(financeiro).historico);
+  assert.equal(resumo.despesas, 318.79);
+  assert.equal(resumo.liquido, 146.32);
+
+  assert.equal((await salvar(banco, turno)).repetida, true, 'Reenvio reutiliza o mesmo recibo de operação.');
+  assert.equal(banco.documentos.get(financeiro).historico.length, 2, 'A repetição não cria terceiro lançamento.');
+  assert.equal(saldoVerificavelEmCentavos(banco.documentos.get(financeiro), `diaria:${uuidReservaA}`), 2500);
 });

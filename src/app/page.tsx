@@ -23,7 +23,7 @@ import GestaoCaixinhas from '@/components/gestao/GestaoCaixinhas';
 import { auth } from '@/lib/firebase';
 import { useGestao } from '@/lib/useGestao';
 import { useFinanceiroIntegrado, type SessaoFinanceiraLocal } from '@/lib/useFinanceiroIntegrado';
-import { reaisParaCentavos } from '@/lib/centavosFinanceiros';
+import { arredondarDecimalParaUnidades, arredondarReaisParaCentavos, reaisParaCentavos } from '@/lib/centavosFinanceiros';
 import { useCompartilhamento, type EstadoCompartilhamento } from '@/lib/useCompartilhamento';
 import ContaCompartilhamento from '@/components/ContaCompartilhamento';
 import type { EspacoSelecionado } from '@/components/Compartilhamento';
@@ -146,7 +146,7 @@ function PainelMotorista({ uid, email, readOnly = false, viewerUid, sharing, esp
           : financeiro.servicoDisponivel === false ? 'blocked-service-unavailable'
             : financeiro.ocupado ? 'blocked-operation-in-progress' : 'blocked-other'
     : undefined;
-  const paraCentavos = (valor: string) => reaisParaCentavos(numero(valor));
+  const paraCentavos = (valor: string) => arredondarReaisParaCentavos(numero(valor));
   const diagnosticarTurno = financeiro?.producao ? async (tentativa: string, etapa: string) => {
     try {
       const token = await tokenFinanceiro(viewerUid ?? uid);
@@ -254,8 +254,9 @@ function PainelMotorista({ uid, email, readOnly = false, viewerUid, sharing, esp
             const salvo = await registrar(base, () => ({
               tipo: 'turno', ...(editando && { lancamentoId: editando.id }), data: form.data,
               faturamentoCentavos: paraCentavos(form.faturamento), combustivelCentavos: paraCentavos(form.combustivel),
-              litrosCentesimos: paraCentavos(form.litros), kmTrabalhadoCentesimos: paraCentavos(form.kmTrabalhado),
-              kmTotalCentesimos: paraCentavos(form.kmTotal), reserva1Centavos: paraCentavos(form.reserva1),
+              litrosMilesimos: arredondarDecimalParaUnidades(numero(form.litros), 3),
+              kmTrabalhadoCentesimos: arredondarDecimalParaUnidades(numero(form.kmTrabalhado), 2),
+              kmTotalCentesimos: arredondarDecimalParaUnidades(numero(form.kmTotal), 2), reserva1Centavos: paraCentavos(form.reserva1),
               reserva2Centavos: paraCentavos(form.reserva2),
               reservas: form.reservas.map(reserva => ({ id: reserva.id, nome: reserva.nome, valorCentavos: paraCentavos(reserva.valor) })),
             }), tentativa);

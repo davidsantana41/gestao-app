@@ -1,5 +1,51 @@
 const limiteSeguro = BigInt(Number.MAX_SAFE_INTEGER);
 
+function validarEscala(casas: number) {
+  if (!Number.isSafeInteger(casas) || casas < 0 || casas > 6) throw new Error('Escala decimal inválida.');
+}
+
+/** Converte um decimal para unidades inteiras na escala indicada, arredondando empates para longe de zero. */
+export function arredondarDecimalParaUnidades(valor: number, casas: number): number {
+  validarEscala(casas);
+  if (typeof valor !== 'number' || !Number.isFinite(valor)) throw new Error('Valor decimal inválido.');
+  const partes = /^(-?)(\d+)(?:\.(\d+))?(?:e([+-]?\d+))?$/i.exec(String(valor));
+  if (!partes) throw new Error('Valor decimal inválido.');
+  const [, sinal, inteira, fracao = '', expoenteTexto = '0'] = partes;
+  const expoente = Number(expoenteTexto) - fracao.length + casas;
+  if (!Number.isSafeInteger(expoente) || Math.abs(expoente) > 308) throw new Error('Precisão decimal fora do limite seguro.');
+  const digitos = BigInt(inteira + fracao);
+  let absoluto: bigint;
+  if (expoente >= 0) {
+    absoluto = digitos * BigInt(10) ** BigInt(expoente);
+  } else {
+    const divisor = BigInt(10) ** BigInt(-expoente);
+    const quociente = digitos / divisor;
+    const resto = digitos % divisor;
+    absoluto = quociente + BigInt(resto * BigInt(2) >= divisor);
+  }
+  if (absoluto > limiteSeguro) throw new Error('Valor decimal fora do limite seguro.');
+  const resultado = Number(absoluto);
+  return sinal === '-' ? -resultado : resultado;
+}
+
+/** Arredonda uma entrada monetária para centavos; use reaisParaCentavos para validar valores já contabilizados. */
+export function arredondarReaisParaCentavos(valor: number): number {
+  return arredondarDecimalParaUnidades(valor, 2);
+}
+
+/** Converte unidades inteiras para decimal sem passar pela validação monetária. */
+export function unidadesParaDecimal(unidades: number, casas: number): number {
+  validarEscala(casas);
+  if (!Number.isSafeInteger(unidades)) throw new Error('Unidades decimais inválidas.');
+  return unidades / (10 ** casas);
+}
+
+/** Reserva de acidente: R$ 0,038 por km, com km recebidos em centésimos. */
+export function calcularReservaAcidenteEmCentavos(kmCentesimos: number): number {
+  if (!Number.isSafeInteger(kmCentesimos) || kmCentesimos < 0) throw new Error('Quilometragem inválida.');
+  return arredondarRazaoEmCentavos(kmCentesimos * 38, 1000);
+}
+
 export function somarCentavos(valores: Iterable<number>): number {
   let total = BigInt(0);
   for (const valor of valores) {

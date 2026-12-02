@@ -6,6 +6,7 @@ import { createServer } from 'node:http';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { test } from 'node:test';
+import { webcrypto } from 'node:crypto';
 import ts from 'typescript';
 import { deleteApp, initializeApp } from 'firebase/app';
 import { connectFirestoreEmulator, doc, getDocFromServer, getFirestore, setDoc, terminate, updateDoc } from 'firebase/firestore';
@@ -191,11 +192,59 @@ test('fila criptografada recupera comandos e reconcilia recibos no Chrome com o 
     })()`);
     return aba;
   }
+  async function criarRegistroLegado(conta, geracao, chave, itens, janela) {
+    const escopo = JSON.stringify([conta.uid, espacoId, geracao]);
+    const contexto = new TextEncoder().encode(JSON.stringify(['appcar-fila-financeira-v1', origem, escopo]));
+    const material = await webcrypto.subtle.importKey('raw', new TextEncoder().encode(chave), 'PBKDF2', false, ['deriveKey']);
+    const salt = await webcrypto.subtle.digest('SHA-256', contexto);
+    const chaveCriptografica = await webcrypto.subtle.deriveKey(
+      { name: 'PBKDF2', hash: 'SHA-256', salt, iterations: 600_000 },
+      material, { name: 'AES-GCM', length: 256 }, false, ['encrypt'],
+    );
+    const iv = webcrypto.getRandomValues(new Uint8Array(12));
+    const conteudo = await webcrypto.subtle.encrypt(
+      { name: 'AES-GCM', iv, additionalData: contexto }, chaveCriptografica, new TextEncoder().encode(JSON.stringify(itens)),
+    );
+    const registro = { iv: Array.from(iv), conteudo: Array.from(new Uint8Array(conteudo)) };
+    if (janela) await janela(`(async () => {
+      const registro = ${JSON.stringify(registro)};
+      const db = await new Promise((resolve, reject) => {
+        const pedido = indexedDB.open('appcar-fila-financeira-v1', 1);
+        pedido.onupgradeneeded = () => pedido.result.createObjectStore('filas');
+        pedido.onsuccess = () => resolve(pedido.result);
+        pedido.onerror = () => reject(pedido.error);
+      });
+      try {
+        await new Promise((resolve, reject) => {
+          const tx = db.transaction('filas', 'readwrite', { durability: 'strict' });
+          tx.objectStore('filas').put({ iv: Uint8Array.from(registro.iv), conteudo: Uint8Array.from(registro.conteudo).buffer }, ${JSON.stringify(escopo)});
+          tx.oncomplete = resolve;
+          tx.onabort = () => reject(tx.error || new Error('Falha ao gravar fixture legada.'));
+        });
+      } finally { db.close(); }
+      return true;
+    })()`);
+    return {
+      schema: 'appcar-fila-criptografada-v1', origem, uid: conta.uid, espacoId, geracao,
+      iv: registro.iv, conteudo: registro.conteudo,
+    };
+  }
+  const criarPendenteLegado = (revisao, movimento, geracao = 0) => ({
+    comando: { operacaoId: crypto.randomUUID(), geracao, revisao, alteracao: movimento }, estado: 'pendente',
+  });
   let aba = await abrir();
   console.log('Navegador local abriu a fila no perfil de teste.');
-  const incluir = (revisao, movimento, janela = aba) => janela(`fila.enfileirar(${revisao}, ${JSON.stringify(movimento)})`);
+  const incluir = async (revisao, movimento, janela = aba) => {
+    const itens = await janela('fila.listar()');
+    const item = criarPendenteLegado(revisao, movimento);
+    await criarRegistroLegado(titular, 0, segredo, [...itens, item], janela);
+    return item;
+  };
   const enviar = (janela = aba) => janela('fila.enviarProximo()');
-  const pendente = await incluir(1, entrada);
+  const pendente = criarPendenteLegado(1, entrada);
+  await criarRegistroLegado(titular, 0, segredo, [pendente], aba);
+  assert.equal((await aba('fila.listar()'))[0].estado, 'pendente');
+  assert.equal(await aba('typeof fila.enfileirar'), 'undefined', 'O fluxo online não deve aceitar novos comandos offline.');
   assert.equal(pendente.estado, 'pendente');
   assert.equal((await financeiroAtual())._sync.revision, 1);
   falha = 'antes';
@@ -250,7 +299,10 @@ test('fila criptografada recupera comandos e reconcilia recibos no Chrome com o 
   await assert.rejects(conferir(aba, { ...envelope, schema: 'outra-versao' }), /Versão ou escopo/);
   const semSegredo = await abrir(titular, 0, 'Segredo-incorreto-backup-3K');
   await assert.rejects(conferir(semSegredo, envelope), /segredo local/);
-  await assert.rejects(incluir(2, { ...entrada, refreshToken: 'valor-ficticio' }), /Credenciais/);
+  const arquivoComCredencial = await criarRegistroLegado(titular, 0, segredo, [
+    criarPendenteLegado(2, { ...entrada, refreshToken: 'valor-ficticio' }),
+  ]);
+  await assert.rejects(conferir(aba, arquivoComCredencial), /Integridade/);
   const conteudoRecuperado = await conferir(aba, copia.filaCriptografada);
   assert.deepEqual(conteudoRecuperado[0].recibo, copia.recibos[0]);
   assert.deepEqual(conteudoRecuperado[1], pendenteCompatibilidade);
@@ -296,8 +348,7 @@ test('fila criptografada recupera comandos e reconcilia recibos no Chrome com o 
   assert.deepEqual(await (await abrir(titular, 1))('fila.listar()'), []);
   const guardados = await aba('fila.listar()');
   assert.deepEqual(guardados.map(i => i.estado), ['confirmado', 'conflito', 'rejeitado', 'rejeitado', 'rejeitado', 'rejeitado']);
-  assert.equal(await aba('fila.limparConfirmados(Date.now())'), 1);
-  assert.equal((await aba('fila.listar()')).length, 5);
+  assert.equal((await aba('fila.listar()')).length, 6, 'Registros legados permanecem disponíveis para auditoria.');
   assert.deepEqual((await financeiroAtual()).historico, []);
   const arquivado = (await getDocFromServer(doc(espaco, 'geracoesArquivadas', '0'))).data();
   assert.deepEqual(arquivado.historico, primeiroTotal.historico);

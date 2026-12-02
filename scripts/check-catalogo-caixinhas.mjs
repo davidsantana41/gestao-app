@@ -3,7 +3,8 @@ import { test } from 'node:test';
 import { projetarCatalogoCaixinhas, revisarPendenciasCaixinhas } from '../src/lib/catalogoCaixinhas.ts';
 import { dadosPadrao, lerDados, resumir } from '../src/lib/gestao.ts';
 import { planejarAdocaoCaixinhas, saldoVerificavelEmCentavos } from '../src/lib/integridadeCaixinhas.ts';
-import { arredondarRazaoEmCentavos, centavosParaReais, distribuirCentavos, reaisParaCentavos, somarCentavos } from '../src/lib/centavosFinanceiros.ts';
+import { arredondarRazaoEmCentavos, centavosParaReais, distribuirCentavos, reaisParaCentavos, somarCentavos,
+  somarHistoricoEmCentavos } from '../src/lib/centavosFinanceiros.ts';
 
 const reserva = (id, nome, valor) => ({ id, nome, valor });
 const retirada = (origem, valor) => ({ id: `saida-${origem}`, origem, nome: 'Descrição da retirada', valor });
@@ -196,6 +197,7 @@ test('projeção repetida e leitura de JSON preservam histórico e totais, inclu
   }, 0);
   const totalLegado = [...Object.values(antes.caixinhas), ...Object.values(antes.reservas).map(r => r.valor)]
     .reduce((total, valor) => total + valor, 0);
-  assert.equal(totalProjetado, totalLegado);
+  assert.equal(centavosParaReais(somarHistoricoEmCentavos([totalProjetado])), totalLegado);
+  assert.equal(totalLegado, 27.13);
   assert.equal(totalProjetado, 27.125);
 });

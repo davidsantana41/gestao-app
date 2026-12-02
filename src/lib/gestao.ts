@@ -1,5 +1,7 @@
 import type { SyncMetadata } from './syncSession';
-import { centavosParaReais, somarCentavos, somarHistoricoEmCentavos } from './centavosFinanceiros.ts';
+import { arredondarDecimalParaUnidades, arredondarReaisParaCentavos, calcularReservaAcidenteEmCentavos,
+  centavosParaReais, distribuirCentavos, reaisParaCentavos, somarCentavos, somarHistoricoEmCentavos,
+  unidadesParaDecimal } from './centavosFinanceiros.ts';
 
 export interface SaidaItem {
   id: string;
@@ -46,7 +48,7 @@ export interface DadosPersistidos {
 
 export const moeda = (valor: number) => valor.toLocaleString('pt-BR', { style: 'currency', currency: 'BRL' });
 export const decimal = (valor: number, casas = 2) => valor.toLocaleString('pt-BR', { minimumFractionDigits: casas, maximumFractionDigits: casas });
-export const centavos = (valor: number) => Math.round((valor + Number.EPSILON) * 100) / 100;
+export const centavos = (valor: number) => centavosParaReais(arredondarReaisParaCentavos(valor));
 
 export function numero(texto: string): number {
   const valor = texto.trim().replace(/\s/g, '');
@@ -103,31 +105,75 @@ export function novoFormulario(reservas: ReservaDiariaItem[] = [], original?: La
   };
 }
 
-export function calcularTurno(form: TurnoFormulario, custos: CustoFixoItem[], original?: Lancamento) {
-  const [ano, mes] = form.data.split('-').map(Number);
-  const dias = diasTrabalhoNoMes(ano, mes - 1);
-  const temMovimento = Boolean(original) || [form.faturamento, form.combustivel, form.kmTotal, form.reserva1, form.reserva2, ...form.reservas.map(r => r.valor)].some(v => numero(v) > 0);
-  const detalheFixos = original ? { ...original.detalheCustosFixosDia } : Object.fromEntries(custos.map(c => [c.id, temMovimento ? c.valorMensal / dias : 0]));
-  const fixos = original?.custosFixosDia ?? Object.values(detalheFixos).reduce((s, v) => s + v, 0);
-  const reservas = form.reservas.map(r => ({ id: r.id, nome: r.nome.trim(), valor: centavos(numero(r.valor)) }));
-  const totalReservas = centavos(reservas.reduce((s, r) => s + r.valor, 0));
-  const combustivel = centavos(numero(form.combustivel));
-  const litros = numero(form.litros);
-  const km = numero(form.kmTrabalhado);
-  const acidente = centavos(numero(form.kmTotal) * 0.038);
-  const reserva1 = centavos(numero(form.reserva1)), reserva2 = centavos(numero(form.reserva2));
-  const saidas = original?.saidas ?? [];
-  const despesas = centavos(combustivel + fixos + totalReservas + acidente + reserva1 + reserva2 + saidas.reduce((s, r) => s + r.valor, 0));
-  return { dias, detalheFixos, fixos, reservas, totalReservas, combustivel, litros, km, acidente, reserva1, reserva2, saidas,
-    precoLitro: litros > 0 ? combustivel / litros : 0,
-    consumo: litros > 0 ? km / litros : 0,
-    despesas, liquido: centavos(numero(form.faturamento) - despesas) };
+export function rateioCustosFixosEmCentavos(custos: CustoFixoItem[], data: string, aplicar: boolean) {
+  const [ano, mes, dia] = data.split('-').map(Number);
+  const dias = datasTrabalhoNoMes(ano, mes - 1);
+  const posicao = dias.indexOf(dia);
+  if (!aplicar || posicao < 0) return Object.fromEntries(custos.map(c => [c.id, 0]));
+  return Object.fromEntries(custos.map(c => {
+    const mensal = reaisParaCentavos(c.valorMensal);
+    return [c.id, distribuirCentavos(mensal, dias.length)[posicao]];
+  }));
 }
 
-export function criarTurno(form: TurnoFormulario, custos: CustoFixoItem[], id: string, original?: Lancamento): Lancamento {
-  const c = calcularTurno(form, custos, original);
+export function calcularTurno(form: TurnoFormulario, custos: CustoFixoItem[], original?: Lancamento, historico: Lancamento[] = []) {
+  const [ano, mes] = form.data.split('-').map(Number);
+  const dias = diasTrabalhoNoMes(ano, mes - 1);
+  const faturamentoCentavos = arredondarReaisParaCentavos(numero(form.faturamento));
+  const combustivelCentavos = arredondarReaisParaCentavos(numero(form.combustivel));
+  const litrosMilesimos = arredondarDecimalParaUnidades(numero(form.litros), 3);
+  const kmTrabalhadoCentesimos = arredondarDecimalParaUnidades(numero(form.kmTrabalhado), 2);
+  const kmTotalCentesimos = arredondarDecimalParaUnidades(numero(form.kmTotal), 2);
+  const reserva1Centavos = arredondarReaisParaCentavos(numero(form.reserva1));
+  const reserva2Centavos = arredondarReaisParaCentavos(numero(form.reserva2));
+  const reservasCentavos = form.reservas.map(r => arredondarReaisParaCentavos(numero(r.valor)));
+  const temMovimento = Boolean(original) || [faturamentoCentavos, combustivelCentavos, kmTotalCentesimos,
+    reserva1Centavos, reserva2Centavos, ...reservasCentavos].some(v => v > 0);
+  const data = dataBR(form.data);
+  const diaJaRateado = historico.some(h => h.id !== original?.id && !h.estornadoPor && h.tipo === 'turno'
+    && h.data === data && (h.custosFixosDia > 0 || Object.values(h.detalheCustosFixosDia ?? {}).some(v => v !== 0)));
+  const detalheCentavos = original
+    ? Object.fromEntries(Object.entries(original.detalheCustosFixosDia ?? {})
+      .map(([id, valor]) => [id, arredondarReaisParaCentavos(valor)]))
+    : rateioCustosFixosEmCentavos(custos, form.data, temMovimento && !diaJaRateado);
+  const fixosCentavos = original
+    ? Object.keys(detalheCentavos).length
+      ? somarCentavos(Object.values(detalheCentavos))
+      : arredondarReaisParaCentavos(original.custosFixosDia ?? 0)
+    : somarCentavos(Object.values(detalheCentavos));
+  const detalheFixos = Object.fromEntries(Object.entries(detalheCentavos)
+    .map(([id, valor]) => [id, centavosParaReais(valor)]));
+  const fixos = centavosParaReais(fixosCentavos);
+  const reservas = form.reservas.map((r, indice) => ({
+    id: r.id, nome: r.nome.trim(), valor: centavosParaReais(reservasCentavos[indice]),
+  }));
+  const totalReservasCentavos = somarCentavos(reservasCentavos);
+  const totalReservas = centavosParaReais(totalReservasCentavos);
+  const combustivel = centavosParaReais(combustivelCentavos);
+  const litros = unidadesParaDecimal(litrosMilesimos, 3);
+  const km = unidadesParaDecimal(kmTrabalhadoCentesimos, 2);
+  const kmTotal = unidadesParaDecimal(kmTotalCentesimos, 2);
+  const acidenteCentavos = calcularReservaAcidenteEmCentavos(kmTotalCentesimos);
+  const acidente = centavosParaReais(acidenteCentavos);
+  const reserva1 = centavosParaReais(reserva1Centavos), reserva2 = centavosParaReais(reserva2Centavos);
+  const saidas = (original?.saidas ?? []).map(saida => ({ ...saida,
+    valor: centavosParaReais(arredondarReaisParaCentavos(saida.valor)) }));
+  const saidasCentavos = saidas.map(saida => reaisParaCentavos(saida.valor));
+  const despesasCentavos = somarCentavos([combustivelCentavos, fixosCentavos, totalReservasCentavos,
+    acidenteCentavos, reserva1Centavos, reserva2Centavos, ...saidasCentavos]);
+  const despesas = centavosParaReais(despesasCentavos);
+  const liquido = centavosParaReais(somarCentavos([faturamentoCentavos, -despesasCentavos]));
+  return { dias, faturamento: centavosParaReais(faturamentoCentavos), detalheFixos, fixos, reservas, totalReservas,
+    combustivel, litros, km, kmTotal, acidente, reserva1, reserva2, saidas,
+    precoLitro: litros > 0 ? combustivel / litros : 0,
+    consumo: litros > 0 ? km / litros : 0,
+    despesas, liquido };
+}
+
+export function criarTurno(form: TurnoFormulario, custos: CustoFixoItem[], id: string, original?: Lancamento, historico: Lancamento[] = []): Lancamento {
+  const c = calcularTurno(form, custos, original, historico);
   return { ...original, id, data: dataBR(form.data), diaSemana: new Date(`${form.data}T12:00:00`).toLocaleDateString('pt-BR', { weekday: 'long' }), tipo: 'turno',
-    faturamentoBruto: centavos(numero(form.faturamento)), combustivel: c.combustivel, litros: c.litros, kmTrabalhado: c.km, kmTotal: numero(form.kmTotal),
+    faturamentoBruto: c.faturamento, combustivel: c.combustivel, litros: c.litros, kmTrabalhado: c.km, kmTotal: c.kmTotal,
     reservaFevereiro: c.reserva1, reservaInvestimento: c.reserva2, reservaAcidente: c.acidente,
     custosFixosDia: c.fixos, detalheCustosFixosDia: c.detalheFixos, reservasDiariasDia: c.reservas,
     saidas: c.saidas, totalDespesas: c.despesas, liquido: c.liquido };
@@ -144,40 +190,54 @@ export function resultado(item: Lancamento) {
     };
   }
   // Retiradas de dinheiro já separado não descontam o saldo principal outra vez.
-  const despesas = item.tipo === 'avulso_saida' ? (item.saidas ?? []).reduce((s, r) => s + (r.origem === 'principal' ? r.valor : 0), 0) : item.totalDespesas;
+  const despesas = item.tipo === 'avulso_saida' ? centavosParaReais(somarHistoricoEmCentavos(
+    (item.saidas ?? []).filter(r => r.origem === 'principal').map(r => r.valor),
+  )) : item.totalDespesas;
   return { despesas, liquido: item.tipo === 'avulso_saida' ? -despesas : item.liquido };
 }
 
 export function resumir(historico: Lancamento[]) {
   const dias = new Set<string>();
-  let faturamento = 0, despesas = 0, liquido = 0, combustivel = 0, km = 0, litros = 0;
-  const caixinhas: Record<string, number> = {};
-  const reservas: Record<string, { nome: string; valor: number }> = {};
+  const faturamentos: number[] = [], despesasHistoricas: number[] = [], liquidos: number[] = [], combustiveis: number[] = [];
+  let km = 0, litros = 0;
+  const caixinhasMovimentos: Record<string, number[]> = {};
+  const reservasMovimentos: Record<string, { nome: string; valores: number[] }> = {};
+  const acumular = (destino: Record<string, number[]>, id: string, valor: number) => {
+    (destino[id] ??= []).push(valor);
+  };
   for (const h of historico) {
     if (h.estornadoPor) continue;
     const r = resultado(h);
-    faturamento += h.faturamentoBruto; despesas += r.despesas; liquido += r.liquido;
-    combustivel += h.combustivel; km += h.kmTrabalhado || 0; litros += h.litros || 0;
+    faturamentos.push(h.faturamentoBruto); despesasHistoricas.push(r.despesas); liquidos.push(r.liquido);
+    combustiveis.push(h.combustivel); km += h.kmTrabalhado || 0; litros += h.litros || 0;
     if (h.tipo === 'turno') dias.add(h.data);
-    for (const [id, valor] of Object.entries(h.detalheCustosFixosDia ?? {})) caixinhas[id] = (caixinhas[id] ?? 0) + valor;
+    for (const [id, valor] of Object.entries(h.detalheCustosFixosDia ?? {})) acumular(caixinhasMovimentos, id, valor);
     for (const reserva of h.reservasDiariasDia ?? []) {
       const id = reserva.id || `nome:${reserva.nome}`;
-      reservas[id] ??= { nome: reserva.nome || 'Reserva antiga sem nome', valor: 0 };
-      reservas[id].valor += reserva.valor;
+      reservasMovimentos[id] ??= { nome: reserva.nome || 'Reserva antiga sem nome', valores: [] };
+      reservasMovimentos[id].valores.push(reserva.valor);
     }
-    for (const [id, valor] of [['reserva1', h.reservaFevereiro], ['reserva2', h.reservaInvestimento], ['reserva3', h.reservaAcidente]] as const) caixinhas[id] = (caixinhas[id] ?? 0) + (valor || 0);
+    for (const [id, valor] of [['reserva1', h.reservaFevereiro], ['reserva2', h.reservaInvestimento], ['reserva3', h.reservaAcidente]] as const) {
+      acumular(caixinhasMovimentos, id, valor || 0);
+    }
     for (const saida of h.saidas ?? []) {
       if (saida.origem === 'principal') continue;
       if (saida.origem.startsWith('diaria:')) {
         const id = saida.origem.slice(7);
-        reservas[id] ??= { nome: saida.nome, valor: 0 };
-        reservas[id].valor -= saida.valor;
-      } else caixinhas[saida.origem] = (caixinhas[saida.origem] ?? 0) - saida.valor;
+        reservasMovimentos[id] ??= { nome: saida.nome, valores: [] };
+        reservasMovimentos[id].valores.push(-saida.valor);
+      } else acumular(caixinhasMovimentos, saida.origem, -saida.valor);
     }
   }
-  liquido = centavosParaReais(somarHistoricoEmCentavos(
-    historico.filter(h => !h.estornadoPor).map(h => resultado(h).liquido),
-  ));
+  const somarValores = (valores: number[]) => centavosParaReais(somarHistoricoEmCentavos(valores));
+  const caixinhas = Object.fromEntries(Object.entries(caixinhasMovimentos).map(([id, valores]) => [id, somarValores(valores)]));
+  const reservas = Object.fromEntries(Object.entries(reservasMovimentos).map(([id, reserva]) => [id,
+    { nome: reserva.nome, valor: somarValores(reserva.valores) },
+  ]));
+  const faturamento = somarValores(faturamentos);
+  const despesas = somarValores(despesasHistoricas);
+  const liquido = somarValores(liquidos);
+  const combustivel = somarValores(combustiveis);
   return { faturamento, despesas, liquido, combustivel, km, litros, dias: dias.size, caixinhas, reservas };
 }
 

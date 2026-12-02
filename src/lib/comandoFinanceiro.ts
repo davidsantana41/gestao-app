@@ -1,5 +1,7 @@
-import { criarTurno, dataBR, datasTrabalhoNoMes, resultado, resumir, type DadosPersistidos, type Lancamento, type PontaTransferencia } from './gestao.ts';
-import { arredondarRazaoEmCentavos, centavosParaReais, distribuirCentavos, reaisParaCentavos, somarCentavos, somarHistoricoEmCentavos } from './centavosFinanceiros.ts';
+import { criarTurno, dataBR, rateioCustosFixosEmCentavos, resultado, resumir,
+  type DadosPersistidos, type Lancamento, type PontaTransferencia } from './gestao.ts';
+import { arredondarDecimalParaUnidades, calcularReservaAcidenteEmCentavos, centavosParaReais,
+  reaisParaCentavos, somarCentavos, somarHistoricoEmCentavos, unidadesParaDecimal } from './centavosFinanceiros.ts';
 
 export const uuidFinanceiro = /^[0-9a-f]{8}-[0-9a-f]{4}-4[0-9a-f]{3}-[89ab][0-9a-f]{3}-[0-9a-f]{12}$/;
 const maxCentavos = 100_000_000_000;
@@ -62,15 +64,19 @@ export function lerComandoFinanceiro(valor: unknown) {
   switch (entrada?.tipo) {
     case 'turno': {
       const c = objeto(entrada, ['tipo', 'lancamentoId', 'data', 'faturamentoCentavos', 'combustivelCentavos',
-        'litrosCentesimos', 'kmTrabalhadoCentesimos', 'kmTotalCentesimos', 'reserva1Centavos', 'reserva2Centavos', 'reservas']);
+        'litrosCentesimos', 'litrosMilesimos', 'kmTrabalhadoCentesimos', 'kmTotalCentesimos', 'reserva1Centavos', 'reserva2Centavos', 'reservas']);
+      if (c.litrosCentesimos !== undefined && c.litrosMilesimos !== undefined) invalido('litros');
       const kmTrabalhado = inteiro(c.kmTrabalhadoCentesimos, 'km trabalhado', 10_000_000);
       const kmTotal = inteiro(c.kmTotalCentesimos, 'km total', 10_000_000);
       if (kmTrabalhado > kmTotal) invalido('km trabalhado');
+      const litros = c.litrosMilesimos !== undefined
+        ? unidadesParaDecimal(inteiro(c.litrosMilesimos, 'litros', 10_000_000), 3)
+        : unidadesParaDecimal(inteiro(c.litrosCentesimos, 'litros', 1_000_000), 2);
       const form = {
         data: dataISO(c.data),
         faturamento: String(inteiro(c.faturamentoCentavos, 'faturamento') / 100),
         combustivel: String(inteiro(c.combustivelCentavos, 'combustível') / 100),
-        litros: String(inteiro(c.litrosCentesimos, 'litros', 1_000_000) / 100),
+        litros: String(litros),
         kmTrabalhado: String(kmTrabalhado / 100), kmTotal: String(kmTotal / 100),
         reserva1: String(inteiro(c.reserva1Centavos, 'reserva 1') / 100),
         reserva2: String(inteiro(c.reserva2Centavos, 'reserva 2') / 100),
@@ -160,18 +166,13 @@ function centavosNaoNegativos(valor: number) {
 }
 
 function rateiosDoTurno(dados: DadosPersistidos, data: string, item: Lancamento) {
-  const [ano, mes, dia] = data.split('-').map(Number);
-  const dias = datasTrabalhoNoMes(ano, mes - 1);
-  const posicao = dias.indexOf(dia);
   const temMovimento = [item.faturamentoBruto, item.combustivel, item.kmTotal, item.reservaFevereiro,
     item.reservaInvestimento, ...(item.reservasDiariasDia ?? []).map(r => r.valor)].some(valor => valor > 0);
   const diaComRateio = dados.historico.some(h => !h.estornadoPor && h.tipo === 'turno' && h.data === item.data
     && (h.custosFixosDia > 0 || Object.values(h.detalheCustosFixosDia ?? {}).some(valor => valor !== 0)));
-  const aplicar = temMovimento && posicao >= 0 && !diaComRateio;
-  return Object.fromEntries(dados.custosFixos.map(c => {
-    const mensal = centavosNaoNegativos(c.valorMensal);
-    return [c.id, aplicar ? centavosParaReais(distribuirCentavos(mensal, dias.length)[posicao]) : 0];
-  }));
+  const aplicar = temMovimento && !diaComRateio;
+  const valores = rateioCustosFixosEmCentavos(dados.custosFixos, data, aplicar);
+  return Object.fromEntries(Object.entries(valores).map(([id, valor]) => [id, centavosParaReais(valor)]));
 }
 
 /** Calcula os totais do piloto em centavos e preserva lançamentos que não são o alvo. */
@@ -200,9 +201,10 @@ export function montarFinanceiro(dados: DadosPersistidos, comando: ComandoFinanc
       item.reservasDiariasDia = item.reservasDiariasDia?.map(r => ({ ...r, nome: nomesOriginais.get(r.id) ?? r.nome }));
     }
     const detalhe = anterior ? item.detalheCustosFixosDia ?? {} : rateiosDoTurno(dados, comando.form.data, item);
-    const fixos = anterior ? somarHistoricoEmCentavos([anterior.custosFixosDia])
+    const fixos = anterior ? centavosNaoNegativos(item.custosFixosDia)
       : somarCentavos(Object.values(detalhe).map(centavosNaoNegativos));
-    const acidente = arredondarRazaoEmCentavos(reaisParaCentavos(item.kmTotal) * 38, 1000);
+    const kmTotalCentesimos = arredondarDecimalParaUnidades(item.kmTotal, 2);
+    const acidente = calcularReservaAcidenteEmCentavos(kmTotalCentesimos);
     const despesas = somarCentavos([
       fixos, acidente, ...[item.combustivel, item.reservaFevereiro, item.reservaInvestimento,
         ...(item.reservasDiariasDia ?? []).map(r => r.valor), ...(item.saidas ?? []).map(s => s.valor)].map(centavosNaoNegativos),
