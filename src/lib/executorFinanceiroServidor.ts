@@ -25,6 +25,7 @@ export class ErroServico extends Error {
 
 export async function confirmarComando(tx: TransacaoFinanceira, uid: string, espacoId: string, financeiro: string,
   entrada: unknown, opcoes?: { atualizarCampos: boolean; criarCusto: boolean; criarReservaDiaria?: boolean;
+    incluirFinanceiroNoRecibo?: boolean;
     validarSaldoOrigemTransferencia?: (antes: DadosPersistidos, id: IdCaixinha, valorCentavos: number) => Promise<void>;
     validarSaldos?: (antes: DadosPersistidos, depois: DadosPersistidos, ids: IdCaixinha[]) => Promise<void> }) {
   let comando;
@@ -38,14 +39,13 @@ export async function confirmarComando(tx: TransacaoFinanceira, uid: string, esp
   const espaco = 'espacosFinanceiros/' + espacoId;
   const evento = espaco + '/operacoes/' + comando.operacaoId;
 
-  const controle = await tx.get(espaco);
+  const [controle, documento] = await Promise.all([tx.get(espaco), tx.get(financeiro)]);
   const permissao = comando.tipo === 'transferencia-interna'
     ? comando.origem === 'principal' ? 'deposito-caixinha' : 'retirada'
     : comando.tipo;
   if (!podeExecutarComandoFinanceiro(uid, controle, permissao)) {
     throw new ErroServico(403, 'Operação não autorizada neste espaço.');
   }
-  const documento = await tx.get(financeiro);
   const sync = metadata(documento);
   if (!documento?._sync || comando.geracao !== sync.generation) {
     throw new ErroServico(409, 'Geração financeira divergente.', 'geracao-divergente');
@@ -55,7 +55,12 @@ export async function confirmarComando(tx: TransacaoFinanceira, uid: string, esp
     if (confirmado.assinatura !== assinatura || confirmado.autorUid !== uid || confirmado.geracao !== sync.generation) {
       throw new ErroServico(409, 'ID de operação já utilizado.');
     }
-    return { operacaoId: comando.operacaoId, revisao: confirmado.revisao as number, repetida: true };
+    return {
+      operacaoId: comando.operacaoId,
+      revisao: confirmado.revisao as number,
+      repetida: true,
+      ...(opcoes?.incluirFinanceiroNoRecibo && { financeiro: lerDados(documento) }),
+    };
   }
   if (await tx.get(espaco + '/administracao/' + comando.operacaoId)) {
     throw new ErroServico(409, 'ID de operação já utilizado.');
@@ -167,7 +172,12 @@ export async function confirmarComando(tx: TransacaoFinanceira, uid: string, esp
       ...(comando.tipo === 'estornar' && { motivo: comando.motivo }),
     }),
   });
-  return { operacaoId: comando.operacaoId, revisao: proximaRevisao, repetida: false };
+  return {
+    operacaoId: comando.operacaoId,
+    revisao: proximaRevisao,
+    repetida: false,
+    ...(opcoes?.incluirFinanceiroNoRecibo && { financeiro: { ...depois, _sync } }),
+  };
 }
 
 function validarMovimentos<T>(acao: () => T): T {

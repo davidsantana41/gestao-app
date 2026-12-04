@@ -16,12 +16,13 @@ export interface EstadoCompartilhamento {
   revogar: () => Promise<void>;
   aceitar: (convite: ConviteCompartilhamento) => Promise<void>;
 }
-export function useCompartilhamento(uid: string, email: string | null): EstadoCompartilhamento {
+export function useCompartilhamento(uid: string, email: string | null, ativo = true): EstadoCompartilhamento {
   const [meuConvite, setMeuConvite] = useState<ConviteCompartilhamento | null>(null);
   const [pendentes, setPendentes] = useState<ConviteCompartilhamento[]>([]);
   const [ativos, setAtivos] = useState<ConviteCompartilhamento[]>([]);
   const [erro, setErro] = useState('');
   useEffect(() => {
+    if (!ativo) return;
     const falha = (error: unknown) => setErro(error instanceof Error ? error.message : 'Não foi possível verificar os compartilhamentos.');
     const unsub = [
       observarConviteDoProprietario(db, uid, setMeuConvite, falha),
@@ -29,7 +30,7 @@ export function useCompartilhamento(uid: string, email: string | null): EstadoCo
       observarCompartilhamentosAtivos(db, uid, setAtivos, falha),
     ];
     return () => unsub.forEach(stop => stop());
-  }, [uid, email]);
+  }, [uid, email, ativo]);
   const convidar = useCallback(async (partnerEmail: string) => {
     await criarConvite(db, uid, partnerEmail);
   }, [uid]);

@@ -13,7 +13,14 @@ export type LeituraCaixinhas = {
 };
 
 export type SessaoFinanceiraLocal = { uid: string; espacoId: string; email: string; senha: string };
-type SessaoFinanceiraReal = { uid: string; espacoId: string; titular: string; readOnly: boolean; obterToken: () => Promise<string | null> };
+export type LeituraFinanceiraInicial = {
+  modo: 'integrado'; espacoId: string; gravavel: boolean;
+  financeiro: DadosPersistidos; caixinhas: LeituraCaixinhas;
+};
+type SessaoFinanceiraReal = {
+  uid: string; espacoId: string; titular: string; readOnly: boolean; obterToken: () => Promise<string | null>;
+  leituraInicial?: LeituraFinanceiraInicial;
+};
 type Fila = Awaited<ReturnType<typeof abrirFilaFinanceiraOffline>>;
 type FilaAberta = { geracao: number; fila: Fila };
 type ComandoDiretoPendente = { operacaoId: string; geracao: number; revisao: number; assinatura: string; statusVerificado: boolean };
@@ -39,19 +46,22 @@ function obterConectividadeNoServidor() {
 export function useFinanceiroIntegrado(identidade: SessaoFinanceiraLocal | SessaoFinanceiraReal) {
   const { uid, espacoId } = identidade;
   const real = 'obterToken' in identidade ? identidade : undefined;
-  const [leituraConfirmada, setLeituraConfirmada] = useState<{ financeiro: DadosPersistidos; caixinhas?: LeituraCaixinhas }>();
+  const leituraInicial = real?.leituraInicial;
+  const [leituraConfirmada, setLeituraConfirmada] = useState<{ financeiro: DadosPersistidos; caixinhas?: LeituraCaixinhas } | undefined>(
+    () => leituraInicial ? { financeiro: leituraInicial.financeiro, caixinhas: leituraInicial.caixinhas } : undefined,
+  );
   const dados = leituraConfirmada?.financeiro;
   const [itens, setItens] = useState<ItemFilaFinanceira[]>([]);
   const [geracoes, setGeracoes] = useState<number[]>([]);
   const [geracoesConferidas, setGeracoesConferidas] = useState<number[]>([]);
   const [filaLocalVerificada, setFilaLocalVerificada] = useState(false);
   const conectada = useSyncExternalStore(assinarConectividade, obterConectividade, obterConectividadeNoServidor);
-  const [servicoDisponivel, setServicoDisponivel] = useState<boolean | null>(null);
-  const [sincronizando, setSincronizando] = useState(true);
+  const [servicoDisponivel, setServicoDisponivel] = useState<boolean | null>(leituraInicial ? true : null);
+  const [sincronizando, setSincronizando] = useState(!leituraInicial);
   const [aberta, setAberta] = useState<number>();
   const [erro, setErro] = useState('');
   const [ocupado, setOcupado] = useState(false);
-  const [gravavel, setGravavel] = useState(!real);
+  const [gravavel, setGravavel] = useState(real ? !real.readOnly && leituraInicial?.gravavel === true : true);
   const [revisaoConfirmada, setRevisaoConfirmada] = useState<{ geracao: number; revisao: number }>();
   const fila = useRef<FilaAberta>(null);
   const comandoDiretoPendente = useRef<ComandoDiretoPendente | undefined>(undefined);
@@ -59,6 +69,8 @@ export function useFinanceiroIntegrado(identidade: SessaoFinanceiraLocal | Sessa
   const sessao = useRef<{ token: string; ate: number }>(null);
   const consultaAtiva = useRef<Promise<void> | null>(null);
   const ultimaConsulta = useRef(0);
+  const atualizacaoInterfacePendente = useRef<{ tentativa: string; geracao: number; revisao: number; inicio: number;
+    diagnosticar: (tentativa: string, etapa: string, duracaoMs?: number) => Promise<void> } | undefined>(undefined);
 
   async function obterToken() {
     if ('obterToken' in identidade) return identidade.obterToken();
@@ -75,10 +87,10 @@ export function useFinanceiroIntegrado(identidade: SessaoFinanceiraLocal | Sessa
     return sessao.current.token;
   }
 
-  async function consultar() {
+  async function consultar(opcoes: { silenciosa?: boolean } = {}) {
     if (consultaAtiva.current) return consultaAtiva.current;
     const consulta = (async () => {
-    setSincronizando(true);
+    if (!opcoes.silenciosa) setSincronizando(true);
     let respostaRecebida = false;
     try {
     const token = await obterToken();
@@ -121,7 +133,7 @@ export function useFinanceiroIntegrado(identidade: SessaoFinanceiraLocal | Sessa
       if (!respostaRecebida) setServicoDisponivel(false);
       throw falha;
     } finally {
-      setSincronizando(false);
+      if (!opcoes.silenciosa) setSincronizando(false);
       consultaAtiva.current = null;
     }
     })();
@@ -193,7 +205,8 @@ export function useFinanceiroIntegrado(identidade: SessaoFinanceiraLocal | Sessa
   }
 
   useEffect(() => {
-    void consultar().catch(falha => setErro((falha as Error).message));
+    if (leituraInicial) ultimaConsulta.current = Date.now();
+    else void consultar().catch(falha => setErro((falha as Error).message));
     if (!real?.readOnly) void geracoesDaFila(uid, espacoId).then(atuais => {
       setGeracoes(atuais);
       setFilaLocalVerificada(true);
@@ -222,6 +235,19 @@ export function useFinanceiroIntegrado(identidade: SessaoFinanceiraLocal | Sessa
     };
   // eslint-disable-next-line react-hooks/exhaustive-deps
   }, []);
+
+  useEffect(() => {
+    const pendente = atualizacaoInterfacePendente.current;
+    const versao = leituraConfirmada?.financeiro._sync;
+    if (!pendente || !versao) return;
+    if (versao.generation > pendente.geracao) {
+      atualizacaoInterfacePendente.current = undefined;
+      return;
+    }
+    if (versao.generation !== pendente.geracao || versao.revision < pendente.revisao) return;
+    atualizacaoInterfacePendente.current = undefined;
+    void pendente.diagnosticar(pendente.tentativa, 'ui-update-client', Math.round(performance.now() - pendente.inicio)).catch(() => {});
+  }, [leituraConfirmada, revisaoConfirmada]);
 
   function desbloquear(segredoLocal: string, geracao: number) {
     if (real?.readOnly) return;
@@ -253,7 +279,7 @@ export function useFinanceiroIntegrado(identidade: SessaoFinanceiraLocal | Sessa
   const motivoBloqueio = estadoGravacao.motivo;
 
   async function registrar(base: DadosPersistidos, alteracao: Record<string, unknown>, tentativaTurno?: string,
-    diagnosticar?: (tentativa: string, etapa: string) => Promise<void>) {
+    diagnosticar?: (tentativa: string, etapa: string, duracaoMs?: number) => Promise<void>) {
     const sync = base._sync;
     if (!podeSalvar || !sync) return false;
     if (navigator.onLine && conectada) {
@@ -265,10 +291,14 @@ export function useFinanceiroIntegrado(identidade: SessaoFinanceiraLocal | Sessa
       if (anterior && !anterior.statusVerificado && await consultarOperacaoPendente()) return true;
       const comando = anterior ?? { operacaoId: crypto.randomUUID(), geracao: sync.generation, revisao: sync.revision, assinatura, statusVerificado: false };
       comandoDiretoPendente.current = comando;
+      let atualizarEmSegundoPlano = false;
       const enviado = await exclusivo(async () => {
+        const inicioAutenticacaoCliente = performance.now();
         const token = await obterToken();
         if (!token) throw new Error('Autentique a conta para registrar a operação.');
+        if (tentativaTurno) void diagnosticar?.(tentativaTurno, 'auth-client', Math.round(performance.now() - inicioAutenticacaoCliente)).catch(() => {});
         let resposta: Response;
+        const inicioConfirmacaoCliente = performance.now();
         try {
           const destino = real ? `/api/financeiro?espaco=${encodeURIComponent(espacoId)}` : `/espacos/${encodeURIComponent(espacoId)}/comandos`;
           resposta = await fetch(destino, {
@@ -291,17 +321,45 @@ export function useFinanceiroIntegrado(identidade: SessaoFinanceiraLocal | Sessa
           if (resposta.status >= 400 && resposta.status < 500) comandoDiretoPendente.current = undefined;
           throw new Error(typeof falha.erro === 'string' ? falha.erro : 'O serviço recusou a operação. Atualize os dados e confira o motivo.');
         }
-        const recibo = await resposta.json().catch(() => null) as { operacaoId?: unknown; revisao?: unknown; repetida?: unknown } | null;
+        const recibo = await resposta.json().catch(() => null) as {
+          operacaoId?: unknown; revisao?: unknown; repetida?: unknown; financeiro?: unknown;
+        } | null;
         if (recibo?.operacaoId !== comando.operacaoId || !Number.isSafeInteger(recibo.revisao)
             || (!recibo.repetida && recibo.revisao !== sync.revision + 1)) {
           throw new Error('O recibo do servidor não corresponde à operação. Atualize os dados antes de tentar novamente.');
         }
+        if (tentativaTurno) void diagnosticar?.(tentativaTurno, 'confirmation-client', Math.round(performance.now() - inicioConfirmacaoCliente)).catch(() => {});
         comandoDiretoPendente.current = undefined;
+        const financeiroRecebido = recibo.financeiro && typeof recibo.financeiro === 'object'
+          ? recibo.financeiro as DadosPersistidos : undefined;
+        const syncRecebido = financeiroRecebido?._sync;
+        const reciboComFinanceiroConfirmado = Boolean(real && financeiroRecebido
+          && Array.isArray(financeiroRecebido.historico) && Array.isArray(financeiroRecebido.custosFixos)
+          && Number.isSafeInteger(syncRecebido?.generation) && syncRecebido?.generation === sync.generation
+          && Number.isSafeInteger(syncRecebido?.revision) && syncRecebido.revision >= (recibo.revisao as number));
+        if (tentativaTurno && diagnosticar) {
+          atualizacaoInterfacePendente.current = {
+            tentativa: tentativaTurno, geracao: sync.generation, revisao: recibo.revisao as number,
+            inicio: performance.now(), diagnosticar,
+          };
+        }
+        if (reciboComFinanceiroConfirmado && financeiroRecebido && syncRecebido) {
+          atualizarEmSegundoPlano = true;
+          setLeituraConfirmada(atual => {
+            const base = atual?.financeiro._sync;
+            if (base && (base.generation > syncRecebido.generation
+                || (base.generation === syncRecebido.generation && base.revision > syncRecebido.revision))) return atual;
+            return { financeiro: financeiroRecebido, caixinhas: undefined };
+          });
+          setRevisaoConfirmada({ geracao: syncRecebido.generation, revisao: syncRecebido.revision });
+          return true;
+        }
         setRevisaoConfirmada({ geracao: sync.generation, revisao: recibo.revisao as number });
         try { await consultar(); }
         catch { setErro('A operação foi confirmada, mas os dados ainda não sincronizaram. O painel tentará atualizar automaticamente.'); }
         return true;
       }, true);
+      if (atualizarEmSegundoPlano) void consultar({ silenciosa: true }).catch(() => {});
       return enviado === true;
     }
     throw new Error('Sem conexão. Nenhuma operação foi enfileirada; os campos preenchidos foram preservados.');

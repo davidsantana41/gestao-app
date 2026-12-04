@@ -39,16 +39,20 @@ function Icone({ nome }: { nome: string }) {
 
 export function useNavegacaoApp(mostrarEspacos = true) {
   const [secao, setSecao] = useState<SecaoApp>('visao-geral');
+  const [visitadas, setVisitadas] = useState<Set<SecaoApp>>(() => new Set(['visao-geral']));
   useEffect(() => {
     const ler = () => {
       const valor = new URLSearchParams(window.location.search).get('secao');
-      setSecao(secoes.some(item => item.id === valor && (mostrarEspacos || item.id !== 'espacos')) ? valor as SecaoApp : 'visao-geral');
+      const destino = secoes.some(item => item.id === valor && (mostrarEspacos || item.id !== 'espacos')) ? valor as SecaoApp : 'visao-geral';
+      setSecao(destino);
+      setVisitadas(atuais => atuais.has(destino) ? atuais : new Set([...atuais, destino]));
     };
-    ler();
+    const frame = window.requestAnimationFrame(ler);
     window.addEventListener('popstate', ler);
-    return () => window.removeEventListener('popstate', ler);
+    return () => { window.cancelAnimationFrame(frame); window.removeEventListener('popstate', ler); };
   }, [mostrarEspacos]);
   function navegar(destino: SecaoApp) {
+    setVisitadas(atuais => atuais.has(destino) ? atuais : new Set([...atuais, destino]));
     if (new URLSearchParams(window.location.search).get('secao') !== destino) {
       const url = new URL(window.location.href);
       url.searchParams.set('secao', destino);
@@ -56,7 +60,7 @@ export function useNavegacaoApp(mostrarEspacos = true) {
     }
     setSecao(destino);
   }
-  return { secao, navegar };
+  return { secao, navegar, visitadas };
 }
 
 export function definirSecaoInicial(destino: SecaoApp = 'visao-geral') {

@@ -116,9 +116,48 @@ export const setDoc = async (_ref, dados) => {
       if (result.exceptionDetails) throw new Error(result.exceptionDetails.exception?.description || result.exceptionDetails.text);
       return result.result.value;
     };
+    if (process.argv.includes('--performance')) {
+      const registroBase = { id: 'performance-base', data: '03/12/2026', diaSemana: 'quinta-feira', tipo: 'turno',
+        descricao: 'Turno sintético de desempenho', faturamentoBruto: 300, combustivel: 40, litros: 10,
+        kmTrabalhado: 100, kmTotal: 110, reservaFevereiro: 2, reservaInvestimento: 3, reservaAcidente: 4.18,
+        custosFixosDia: 15, detalheCustosFixosDia: { '1': 15 }, reservasDiariasDia: [], saidas: [], totalDespesas: 71.68, liquido: 228.32 };
+      const quantidade = Number(process.env.APPCAR_PERF_HISTORY || 500);
+      const benchmark = { custosFixos: [{ id: '1', nome: 'Custo sintético', valorMensal: 450 }], reservasDiarias: [],
+        nomeReserva1: 'Reserva 1', nomeReserva2: 'Reserva 2', nomeReserva3: 'Reserva 3', lembrete: '', modoEscuro: true,
+        historico: Array.from({ length: quantidade }, (_, index) => ({ ...registroBase, id: `performance-${index}` })) };
+      await send('Page.addScriptToEvaluateOnNewDocument', { source: `window.__apcarLongTasks=[];new PerformanceObserver(list=>window.__apcarLongTasks.push(...list.getEntries().map(item=>item.duration))).observe({type:'longtask',buffered:true});` }, sessionId);
+      await send('Page.navigate', { url: `http://127.0.0.1:${port}` }, sessionId);
+      await evaluate(`new Promise((resolve, reject) => { const start = Date.now(); const timer = setInterval(() => { if (document.querySelector('.app-shell-nav') && !document.querySelector('#pagina-visao-geral')?.hidden) { clearInterval(timer); resolve(true); } else if (Date.now() - start > 20000) { clearInterval(timer); reject(new Error(document.body.textContent)); } }, 50); })`);
+      await evaluate(`localStorage.setItem('mock-remote',${JSON.stringify(JSON.stringify(benchmark))})`);
+      const amostras = [];
+      for (let indice = 0; indice < 3; indice++) {
+        const inicio = Date.now();
+        await send('Page.reload', {}, sessionId);
+        await evaluate(`new Promise((resolve, reject) => { const start = Date.now(); const timer = setInterval(() => { if (document.querySelector('#pagina-visao-geral')?.textContent.includes('${quantidade} lançamentos salvos')) { clearInterval(timer); resolve(true); } else if (Date.now() - start > 20000) { clearInterval(timer); reject(new Error(document.body.textContent)); } }, 50); })`);
+        const amostra = await evaluate(`(() => ({
+          fcpMs: performance.getEntriesByName('first-contentful-paint')[0]?.startTime ?? null,
+          resources: performance.getEntriesByType('resource').length,
+          encodedBytes: performance.getEntriesByType('resource').reduce((total, item) => total + (item.encodedBodySize || 0), 0),
+          reportRowsAtStartup: document.querySelectorAll('.historico-tabela tbody tr').length,
+          longTasks: window.__apcarLongTasks || [],
+          historyText: [...document.querySelectorAll('#pagina-visao-geral .metrica small')].find(item => item.textContent.includes('lançamentos salvos'))?.textContent || ''
+        }))()`);
+        assert.equal(amostra.historyText, `${quantidade} lançamentos salvos`);
+        assert.equal(amostra.reportRowsAtStartup, 0, 'Relatórios não devem montar linhas antes de abrir essa seção.');
+        amostras.push({ sample: indice + 1, panelReadyMs: Date.now() - inicio, ...amostra });
+      }
+      console.log(JSON.stringify({ history: quantidade, samples: amostras }, null, 2));
+      return;
+    }
     await send('Page.navigate', { url: `http://127.0.0.1:${port}` }, sessionId);
-    await evaluate(`new Promise((resolve, reject) => { const start = Date.now(); const timer = setInterval(() => { if (document.querySelector('[data-testid="total-reservas"]')) { clearInterval(timer); resolve(true); } else if (Date.now() - start > 20000) { clearInterval(timer); reject(new Error(document.body.textContent)); } }, 50); })`);
+    await evaluate(`new Promise((resolve, reject) => { const start = Date.now(); const timer = setInterval(() => { if (document.querySelector('.app-shell-nav') && document.querySelector('#pagina-visao-geral') && !document.querySelector('#pagina-visao-geral').hidden) { clearInterval(timer); resolve(true); } else if (Date.now() - start > 20000) { clearInterval(timer); reject(new Error(document.body.textContent)); } }, 50); })`);
     assert.equal(await evaluate("document.querySelector('#pagina-visao-geral')?.hidden"), false, 'A gestão deve abrir na visão geral.');
+    assert.equal(await evaluate("Boolean(document.querySelector('[data-testid=total-reservas]'))"), false, 'O formulário do turno deve aguardar a primeira visita à seção.');
+    await evaluate("document.querySelector('#pagina-visao-geral .atalhos-grade button')?.click()");
+    await evaluate(`new Promise((resolve, reject) => { const start = Date.now(); const timer = setInterval(() => { if (document.querySelector('#pagina-turno [data-testid="total-reservas"]')) { clearInterval(timer); resolve(true); } else if (Date.now() - start > 20000) { clearInterval(timer); reject(new Error(document.body.textContent)); } }, 50); })`);
+    assert.equal(await evaluate("document.querySelector('#pagina-turno')?.hidden"), false, 'A primeira visita deve montar e exibir o formulário do turno.');
+    await evaluate("new Promise(resolve => { addEventListener('popstate', resolve, { once: true }); history.back(); })");
+    assert.equal(await evaluate("document.querySelector('#pagina-visao-geral')?.hidden"), false, 'Voltar do formulário deve restaurar a visão geral.');
     await evaluate("[...document.querySelectorAll('.app-shell-nav-item')].find(item => item.textContent.trim() === 'Caixinhas').click()");
     assert.equal(await evaluate("document.querySelector('#pagina-caixinhas')?.hidden"), false, 'A navegação deve exibir a seção selecionada.');
     assert.match(await evaluate('location.search'), /secao=caixinhas/);
@@ -142,6 +181,8 @@ export const setDoc = async (_ref, dados) => {
     await evaluate("document.dispatchEvent(new KeyboardEvent('keydown', { key: 'Escape', bubbles: true }))");
     assert.equal(await evaluate("document.querySelector('.app-shell-sidebar').classList.contains('app-shell-mobile-aberto')"), false, 'Escape deve fechar o menu móvel.');
     await send('Emulation.setDeviceMetricsOverride', { width: 1440, height: 1000, deviceScaleFactor: 1, mobile: false }, sessionId);
+    await evaluate("[...document.querySelectorAll('.app-shell-nav-item')].find(item => item.getAttribute('aria-label')?.startsWith('Config')).click()");
+    await evaluate(`new Promise((resolve, reject) => { const start = Date.now(); const timer = setInterval(() => { if (document.querySelector('.demo-conta-menu summary')) { clearInterval(timer); resolve(true); } else if (Date.now() - start > 20000) { clearInterval(timer); reject(new Error(document.body.textContent)); } }, 50); })`);
     await evaluate(`window.change = (input, value) => { Object.getOwnPropertyDescriptor(HTMLInputElement.prototype, 'value').set.call(input, value); input.dispatchEvent(new Event('input', { bubbles: true })); };
 window.tick = () => new Promise(resolve => setTimeout(resolve, 50));
 window.button = text => [...document.querySelectorAll('button')].find(b => b.textContent.trim() === text);
@@ -172,6 +213,7 @@ window.rows = () => [...document.querySelectorAll('[data-testid="reserva"]')];`)
     assert.equal(legacy.id, 'legado-1');
     await evaluate("button('Histórico e relatórios').click(); tick()");
     const painelPendencias = 'section[aria-labelledby="pendencias-conciliacao-titulo"]';
+    await evaluate(`new Promise((resolve, reject) => { const start = Date.now(); const timer = setInterval(() => { if (document.querySelector(${JSON.stringify(painelPendencias)})) { clearInterval(timer); resolve(true); } else if (Date.now() - start > 20000) { clearInterval(timer); reject(new Error(document.body.textContent)); } }, 50); })`);
     for (const [width, height, mobile] of [[1440, 1000, false], [390, 844, true], [320, 740, true]]) {
       await send('Emulation.setDeviceMetricsOverride', { width, height, deviceScaleFactor: 1, mobile }, sessionId);
       await new Promise(resolve => setTimeout(resolve, 250));
@@ -243,6 +285,7 @@ window.rows = () => [...document.querySelectorAll('[data-testid="reserva"]')];`)
     fs.writeFileSync(path.join(dir, 'desktop.png'), Buffer.from(desktop.data, 'base64'));
     await evaluate(`(async () => {
  button('Custos fixos').click(); await tick();
+ await new Promise((resolve, reject) => { const start = Date.now(); const timer = setInterval(() => { if ([...document.querySelectorAll('label')].some(label => label.querySelector('span')?.textContent === 'Valor mensal (R$)')) { clearInterval(timer); resolve(true); } else if (Date.now() - start > 20000) { clearInterval(timer); reject(new Error(document.body.textContent)); } }, 50); });
  const input = [...document.querySelectorAll('label')].find(l => l.querySelector('span')?.textContent === 'Valor mensal (R$)').querySelector('input');
  change(input, '1000,50'); await tick(); button('Salvar custos fixos').click(); await new Promise(r => setTimeout(r, 350));
  button('Registrar turno').click(); await tick();

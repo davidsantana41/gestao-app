@@ -1,6 +1,6 @@
 'use client';
 
-import { useEffect, useReducer, useRef, useState } from 'react';
+import { useEffect, useMemo, useReducer, useRef, useState } from 'react';
 import { calcularTurno, criarTurno, decimal, moeda, novoFormulario, numero, type DadosPersistidos, type Lancamento, type TurnoFormulario } from '@/lib/gestao';
 import { Campo, Valor } from './Campo';
 import { sinalSaldo } from './saldo';
@@ -36,10 +36,16 @@ export default function TurnoForm({ dados, original, onSalvar, onCancelar, onCom
   const [erro, setErro] = useState('');
   const [processando, setProcessando] = useState(false);
   const form = rascunho;
-  const contagemPorId = new Map<string, number>();
-  for (const reserva of form.reservas) contagemPorId.set(reserva.id, (contagemPorId.get(reserva.id) ?? 0) + 1);
-  const idsDuplicados = new Set([...contagemPorId].filter(([, quantidade]) => quantidade > 1).map(([id]) => id));
-  const conta = calcularTurno(form, dados.custosFixos, original, dados.historico);
+  const idsDuplicados = useMemo(() => {
+    const contagemPorId = new Map<string, number>();
+    for (const reserva of form.reservas) contagemPorId.set(reserva.id, (contagemPorId.get(reserva.id) ?? 0) + 1);
+    return new Set([...contagemPorId].filter(([, quantidade]) => quantidade > 1).map(([id]) => id));
+  }, [form.reservas]);
+  const diaJaRateado = useMemo(() => dados.historico.some(h => h.id !== original?.id && !h.estornadoPor && h.tipo === 'turno'
+    && h.data === form.data.split('-').reverse().join('/')
+    && (h.custosFixosDia > 0 || Object.values(h.detalheCustosFixosDia ?? {}).some(v => v !== 0))),
+  [dados.historico, form.data, original?.id]);
+  const conta = calcularTurno(form, dados.custosFixos, original, dados.historico, diaJaRateado);
   useEffect(() => { diagnosticoRef.current = onDiagnostico; }, [onDiagnostico]);
   useEffect(() => {
     if (bloqueioDiagnostico) void diagnosticoRef.current?.(crypto.randomUUID(), bloqueioDiagnostico).catch(() => {});

@@ -3,6 +3,7 @@ import 'server-only';
 import { mkdtempSync, renameSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
+import { performance } from 'node:perf_hooks';
 import { getVercelOidcToken } from '@vercel/oidc';
 import { applicationDefault, getApps, initializeApp } from 'firebase-admin/app';
 import { getAuth } from 'firebase-admin/auth';
@@ -19,11 +20,44 @@ type Registro = Record<string, unknown>;
 let validacaoOidc: Promise<unknown> | undefined;
 let proximaValidacao = 0;
 
-function listarColecao(db: Firestore, tx: Transaction): TransacaoCatalogo['listar'] {
+type MedidasTransacao = { leituraMs: number; processamentoMs: number; leiturasAtivas: number; inicioLeitura?: number };
+
+function arredondarMs(valor: number) { return Math.max(0, Math.round(valor)); }
+
+function relatarDesempenho(fluxo: string, autenticacaoMs: number, inicioTransacao: number, sucesso: boolean,
+  execucoesTransacao: number, medidas: MedidasTransacao) {
+  console.info('[financeiro-performance]', {
+    fluxo, autenticacaoMs: arredondarMs(autenticacaoMs), leituraMs: arredondarMs(medidas.leituraMs),
+    processamentoMs: arredondarMs(medidas.processamentoMs),
+    transacaoFinanceiraMs: arredondarMs(performance.now() - inicioTransacao), sucesso,
+    tentativasTransacao: execucoesTransacao, repeticoesTransacao: Math.max(0, execucoesTransacao - 1),
+  });
+}
+
+async function lerDocumento(db: Firestore, tx: Transaction, medidas: MedidasTransacao, caminho: string) {
+  iniciarLeitura(medidas);
+  try { return await tx.get(db.doc(caminho)); }
+  finally { finalizarLeitura(medidas); }
+}
+
+function iniciarLeitura(medidas: MedidasTransacao) {
+  if (medidas.leiturasAtivas++ === 0) medidas.inicioLeitura = performance.now();
+}
+
+function finalizarLeitura(medidas: MedidasTransacao) {
+  if (--medidas.leiturasAtivas === 0 && medidas.inicioLeitura !== undefined) {
+    medidas.leituraMs += performance.now() - medidas.inicioLeitura;
+    medidas.inicioLeitura = undefined;
+  }
+}
+
+function listarColecao(db: Firestore, tx: Transaction, medidas: MedidasTransacao): TransacaoCatalogo['listar'] {
   return async (caminho, filtro) => {
     const colecao = db.collection(caminho);
     const consulta = filtro ? colecao.where(filtro.campo, filtro.operador, filtro.valor) : colecao;
-    return (await tx.get(consulta)).docs.map(doc => doc.data());
+    iniciarLeitura(medidas);
+    try { return (await tx.get(consulta)).docs.map(doc => doc.data()); }
+    finally { finalizarLeitura(medidas); }
   };
 }
 
@@ -110,17 +144,29 @@ const etapasDiagnosticoTurno = new Set([
   'blocked-writing-suspended', 'blocked-offline', 'blocked-service-checking',
   'blocked-service-unavailable', 'blocked-operation-in-progress', 'blocked-other',
   'blocked-duplicate-identifiers',
+  'auth-client', 'confirmation-client', 'ui-update-client',
 ]);
+const etapasComDuracao = new Set(['auth-client', 'confirmation-client', 'ui-update-client']);
 
 export async function registrarDiagnosticoTurnoReal(authorization: string | undefined, entrada: unknown) {
   await autenticarRequisicao(authorization);
   if (!entrada || typeof entrada !== 'object' || Array.isArray(entrada)) throw new ErroServico(400, 'Diagnóstico inválido.');
   const evento = entrada as Record<string, unknown>;
-  if (Object.keys(evento).length !== 2 || !uuidFinanceiro.test(String(evento.tentativa))
+  const chaves = Object.keys(evento);
+  if ((chaves.length !== 2 && chaves.length !== 3)
+      || chaves.some(chave => !['tentativa', 'etapa', 'duracaoMs'].includes(chave))
+      || !uuidFinanceiro.test(String(evento.tentativa))
       || typeof evento.etapa !== 'string' || !etapasDiagnosticoTurno.has(evento.etapa)) {
     throw new ErroServico(400, 'Diagnóstico inválido.');
   }
-  console.info('[diagnostico-turno]', { tentativa: evento.tentativa, etapa: evento.etapa });
+  if (chaves.length === 3 && (!etapasComDuracao.has(evento.etapa) || !Number.isFinite(evento.duracaoMs)
+      || !Number.isInteger(evento.duracaoMs) || (evento.duracaoMs as number) < 0 || (evento.duracaoMs as number) > 120_000)) {
+    throw new ErroServico(400, 'Diagnóstico inválido.');
+  }
+  console.info('[diagnostico-turno]', {
+    tentativa: evento.tentativa, etapa: evento.etapa,
+    ...(chaves.length === 3 && { duracaoMs: evento.duracaoMs }),
+  });
   return { registrado: true };
 }
 
@@ -144,11 +190,21 @@ function versaoValida(dados: Registro | undefined) {
 }
 
 export async function consultarFinanceiroReal(authorization: string | undefined, titular: string | null, resolverDestino = false) {
+  const inicioAutenticacao = performance.now();
   const { db, uid } = await autenticarRequisicao(authorization);
+  const autenticacaoMs = performance.now() - inicioAutenticacao;
   const owner = titular ?? uid;
   if (!uidValido(owner)) throw new ErroServico(400, 'Espaço inválido.');
-  return db.runTransaction(async tx => {
-    const ler = async (caminho: string) => (await tx.get(db.doc(caminho))).data();
+  const inicioTransacao = performance.now();
+  let execucoesTransacao = 0;
+  const medidas: MedidasTransacao = { leituraMs: 0, processamentoMs: 0, leiturasAtivas: 0 };
+  try {
+  const resultado = await db.runTransaction(async tx => {
+    execucoesTransacao += 1;
+    const inicioProcessamento = performance.now();
+    const leituraInicial = medidas.leituraMs;
+    try {
+    const ler = async (caminho: string) => (await lerDocumento(db, tx, medidas, caminho)).data();
     if (owner !== uid) {
       const convite = await ler('shareInvites/' + owner);
       if (convite?.ownerUid !== owner || convite.partnerUid !== uid || convite.status !== 'active') {
@@ -159,15 +215,17 @@ export async function consultarFinanceiroReal(authorization: string | undefined,
     if (!marcador) return { modo: 'legado' as const };
     const espacoId = espacoIntegrado(marcador);
     const espaco = 'espacosFinanceiros/' + espacoId;
-    const controle = await ler(espaco);
+    const [controle, dados] = await Promise.all([
+      ler(espaco),
+      resolverDestino ? Promise.resolve(undefined) : ler('users/' + owner + '/appData/main'),
+    ]);
     if (controle?.proprietarioUid !== owner) throw new ErroServico(503, 'Titularidade do espaço não confirmada.');
     if (resolverDestino) return { modo: 'integrado' as const, espacoId };
-    const dados = await ler('users/' + owner + '/appData/main');
     if (!versaoValida(dados)) throw new ErroServico(503, 'Base financeira sem versão compatível.');
     const financeiro = lerDados(dados);
     const proprietario = owner === uid;
     const gravavel = proprietario && marcador.estado === 'ativo' && controle.comandosFinanceiros === true;
-    const caixinhas = await consultarCaixinhas({ listar: listarColecao(db, tx) }, espaco, financeiro, proprietario);
+    const caixinhas = await consultarCaixinhas({ listar: listarColecao(db, tx, medidas) }, espaco, financeiro, proprietario);
     const acoes = gravavel && Array.isArray(controle.operacoesFinanceiras)
       ? controle.operacoesFinanceiras.filter(acao => acaoDeCaixinha(acao) || acao === 'deposito-caixinha' || acao === 'retirada') : [];
     const financeiroVisivel = proprietario ? financeiro : {
@@ -185,7 +243,16 @@ export async function consultarFinanceiroReal(authorization: string | undefined,
       custosFixos: financeiro.custosFixos.map(({ id, nome, valorMensal, cor }) => ({ id, nome, valorMensal, cor })),
     };
     return { modo: 'integrado' as const, espacoId, gravavel, financeiro: financeiroVisivel, caixinhas: { ...caixinhas, acoes } };
+    } finally {
+      medidas.processamentoMs += Math.max(0, performance.now() - inicioProcessamento - (medidas.leituraMs - leituraInicial));
+    }
   });
+  relatarDesempenho(resolverDestino ? 'resolver-destino' : 'consulta-financeira', autenticacaoMs, inicioTransacao, true, execucoesTransacao, medidas);
+  return resultado;
+  } catch (erro) {
+    relatarDesempenho(resolverDestino ? 'resolver-destino' : 'consulta-financeira', autenticacaoMs, inicioTransacao, false, execucoesTransacao, medidas);
+    throw erro;
+  }
 }
 
 export async function consultarOperacaoFinanceiraReal(authorization: string | undefined, contaFila: string | null,
@@ -207,20 +274,39 @@ export async function consultarOperacaoFinanceiraReal(authorization: string | un
 }
 
 export async function gravarFinanceiroReal(authorization: string | undefined, contaFila: string | null,
-  espacoId: string, entrada: unknown) {
+  espacoId: string, entrada: unknown, incluirFinanceiroNoRecibo = false) {
   if (!uuidFinanceiro.test(espacoId)) throw new ErroServico(400, 'Espaço inválido.');
+  const inicioAutenticacao = performance.now();
   const { db, uid, agora } = await autenticarRequisicao(authorization);
+  const autenticacaoMs = performance.now() - inicioAutenticacao;
   if (contaFila !== uid) throw new ErroServico(403, 'A sessão pertence a outra conta.', 'conta-divergente');
-  return db.runTransaction(async tx => {
+  const inicioTransacao = performance.now();
+  let execucoesTransacao = 0;
+  const medidas: MedidasTransacao = { leituraMs: 0, processamentoMs: 0, leiturasAtivas: 0 };
+  try {
+  const recibo = await db.runTransaction(async tx => {
+    execucoesTransacao += 1;
+    const inicioProcessamento = performance.now();
+    const leituraInicial = medidas.leituraMs;
+    try {
     const caminho = 'users/' + uid + '/appData/main';
-    const get: TransacaoFinanceira['get'] = async caminho => (await tx.get(db.doc(caminho))).data();
+    const leituras = new Map<string, Promise<Registro | undefined>>();
+    const get: TransacaoFinanceira['get'] = caminho => {
+      let leitura = leituras.get(caminho);
+      if (!leitura) {
+        leitura = lerDocumento(db, tx, medidas, caminho).then(documento => documento.data());
+        leituras.set(caminho, leitura);
+      }
+      return leitura;
+    };
     const marcador = await get('financeiroIntegrado/' + uid);
     if (!marcador || espacoIntegrado(marcador) !== espacoId) throw new ErroServico(403, 'Espaço integrado não autorizado.');
     if (marcador.estado !== 'ativo') throw new ErroServico(503, 'Envios suspensos neste espaço.');
-    if (!versaoValida(await get(caminho))) throw new ErroServico(503, 'Base financeira sem versão compatível.');
+    const documento = await get(caminho);
+    if (!versaoValida(documento)) throw new ErroServico(503, 'Base financeira sem versão compatível.');
     const adaptador: TransacaoCatalogo = {
       get,
-      listar: listarColecao(db, tx),
+      listar: listarColecao(db, tx, medidas),
       set: (destino, dados) => {
         if (destino === caminho) tx.set(db.doc(destino), dados, { mergeFields: Object.keys(dados) });
         else tx.set(db.doc(destino), dados);
@@ -229,11 +315,20 @@ export async function gravarFinanceiroReal(authorization: string | undefined, co
     };
     const espaco = 'espacosFinanceiros/' + espacoId;
     const tipo = (entrada as { alteracao?: { tipo?: unknown } } | null)?.alteracao?.tipo;
-    if (acaoDeCaixinha(tipo)) return confirmarCaixinha(adaptador, uid, espaco, caminho, entrada);
-    return confirmarComando(adaptador, uid, espacoId, caminho, entrada, {
-      atualizarCampos: true, criarCusto: true, criarReservaDiaria: true,
+    if (acaoDeCaixinha(tipo)) return await confirmarCaixinha(adaptador, uid, espaco, caminho, entrada);
+    return await confirmarComando(adaptador, uid, espacoId, caminho, entrada, {
+      atualizarCampos: true, criarCusto: true, criarReservaDiaria: true, incluirFinanceiroNoRecibo,
       validarSaldoOrigemTransferencia: (antes, id, valor) => validarSaldoOrigemTransferencia(adaptador, espaco, antes, id, valor),
       validarSaldos: (antes, depois, ids) => validarSaldosConciliados(adaptador, espaco, antes, depois, ids),
     });
+    } finally {
+      medidas.processamentoMs += Math.max(0, performance.now() - inicioProcessamento - (medidas.leituraMs - leituraInicial));
+    }
   });
+  relatarDesempenho('gravacao-financeira', autenticacaoMs, inicioTransacao, true, execucoesTransacao, medidas);
+  return recibo;
+  } catch (erro) {
+    relatarDesempenho('gravacao-financeira', autenticacaoMs, inicioTransacao, false, execucoesTransacao, medidas);
+    throw erro;
+  }
 }

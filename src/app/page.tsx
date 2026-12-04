@@ -1,6 +1,7 @@
 'use client';
 
-import { useEffect, useState } from 'react';
+import dynamic from 'next/dynamic';
+import { useEffect, useMemo, useState } from 'react';
 import { onAuthStateChanged, signOut, type User } from 'firebase/auth';
 import Confirmacao from '@/components/Confirmacao';
 import VerificarEmail from '@/components/VerificarEmail';
@@ -10,24 +11,28 @@ import AuthGate from '@/components/AuthGate';
 import ModuloSelecao from '@/components/ModuloSelecao';
 import GestaoFamiliar from '@/components/GestaoFamiliar';
 import AppcarLogo from '@/components/AppcarLogo';
-import CadastroMotorista from '@/components/gestao/CadastroMotorista';
 import IndicadorConexao, { type EstadoConexao } from '@/components/gestao/IndicadorConexao';
 import AppShell, { definirSecaoInicial, useNavegacaoApp } from '@/components/gestao/AppShell';
 import RecuperacaoFilaLegada from '@/components/gestao/RecuperacaoFilaLegada';
-import TurnoForm from '@/components/gestao/TurnoForm';
-import CustosFixos from '@/components/gestao/CustosFixos';
-import AvulsoForm from '@/components/gestao/AvulsoForm';
 import { sinalSaldo } from '@/components/gestao/saldo';
-import Relatorios from '@/components/gestao/Relatorios';
-import GestaoCaixinhas from '@/components/gestao/GestaoCaixinhas';
 import { auth } from '@/lib/firebase';
 import { useGestao } from '@/lib/useGestao';
-import { useFinanceiroIntegrado, type SessaoFinanceiraLocal } from '@/lib/useFinanceiroIntegrado';
+import { useFinanceiroIntegrado, type LeituraFinanceiraInicial, type SessaoFinanceiraLocal } from '@/lib/useFinanceiroIntegrado';
 import { arredondarDecimalParaUnidades, arredondarReaisParaCentavos, reaisParaCentavos } from '@/lib/centavosFinanceiros';
 import { useCompartilhamento, type EstadoCompartilhamento } from '@/lib/useCompartilhamento';
 import ContaCompartilhamento from '@/components/ContaCompartilhamento';
 import type { EspacoSelecionado } from '@/components/Compartilhamento';
 import { calcularSaldosFinanceiros, dataLocal, moeda, numero, resumir, type DadosPersistidos, type Lancamento } from '@/lib/gestao';
+
+function CarregandoSecao() { return <p className="barra-status" role="status">Carregando seção…</p>; }
+
+const TurnoForm = dynamic(() => import('@/components/gestao/TurnoForm'), { loading: CarregandoSecao });
+const AvulsoForm = dynamic(() => import('@/components/gestao/AvulsoForm'), { loading: CarregandoSecao });
+const GestaoCaixinhas = dynamic(() => import('@/components/gestao/GestaoCaixinhas'), { loading: CarregandoSecao });
+const Relatorios = dynamic(() => import('@/components/gestao/Relatorios'), { loading: CarregandoSecao });
+const CustosFixos = dynamic(() => import('@/components/gestao/CustosFixos'), { loading: CarregandoSecao });
+const CadastroMotorista = dynamic(() => import('@/components/gestao/CadastroMotorista'), { loading: CarregandoSecao });
+const HISTORICO_VAZIO: Lancamento[] = [];
 
 function Lembrete({ inicial, onSalvar, readOnly = false }: { inicial: string; onSalvar: (texto: string, base: string) => boolean | Promise<boolean>; readOnly?: boolean }) {
   const [base, setBase] = useState(inicial);
@@ -60,16 +65,17 @@ async function tokenFinanceiro(uid: string) {
   return usuario?.uid === uid && !usuario.isAnonymous ? usuario.getIdToken() : null;
 }
 
-function DashboardFinanceiroReal({ espacoId, viewerUid, ...props }: DashboardProps & { espacoId: string; viewerUid: string }) {
+function DashboardFinanceiroReal({ espacoId, leituraInicial, viewerUid, ...props }: DashboardProps & { espacoId: string; viewerUid: string; leituraInicial?: LeituraFinanceiraInicial }) {
   const financeiro = useFinanceiroIntegrado({
     uid: viewerUid, titular: props.uid, espacoId, readOnly: Boolean(props.readOnly),
     obterToken: () => tokenFinanceiro(viewerUid),
+    leituraInicial,
   });
   return <PainelMotorista {...props} viewerUid={viewerUid} financeiro={financeiro} />;
 }
 
 function ResolverDashboard({ viewerUid, ...props }: DashboardProps & { viewerUid: string }) {
-  const [destino, setDestino] = useState<{ modo: 'legado' } | { modo: 'integrado'; espacoId: string }>();
+  const [destino, setDestino] = useState<{ modo: 'legado' } | ({ modo: 'integrado' } & LeituraFinanceiraInicial)>();
   const [erro, setErro] = useState('');
   const [tentativa, setTentativa] = useState(0);
   useEffect(() => {
@@ -77,7 +83,7 @@ function ResolverDashboard({ viewerUid, ...props }: DashboardProps & { viewerUid
     void (async () => {
       const token = await tokenFinanceiro(viewerUid);
       if (!token) throw new Error('Sessão indisponível.');
-      const resposta = await fetch(`/api/financeiro?destino=1&titular=${encodeURIComponent(props.uid)}`, {
+      const resposta = await fetch(`/api/financeiro?titular=${encodeURIComponent(props.uid)}`, {
         headers: { Authorization: `Bearer ${token}` }, cache: 'no-store', redirect: 'error',
         signal: AbortSignal.any([abortar.signal, AbortSignal.timeout(12000)]),
       });
@@ -85,8 +91,10 @@ function ResolverDashboard({ viewerUid, ...props }: DashboardProps & { viewerUid
       const corpo = await resposta.json();
       if (abortar.signal.aborted) return;
       if (corpo.modo === 'legado') setDestino({ modo: 'legado' });
-      else if (corpo.modo === 'integrado' && typeof corpo.espacoId === 'string') {
-        setDestino({ modo: 'integrado', espacoId: corpo.espacoId });
+      else if (corpo.modo === 'integrado' && typeof corpo.espacoId === 'string'
+          && corpo.financeiro?._sync && Array.isArray(corpo.financeiro.historico)
+          && Array.isArray(corpo.financeiro.custosFixos) && corpo.caixinhas?.relatorio) {
+        setDestino(corpo as { modo: 'integrado' } & LeituraFinanceiraInicial);
       } else throw new Error('Destino financeiro inválido.');
     })().catch(() => {
       if (!abortar.signal.aborted) setErro('Não foi possível confirmar o destino financeiro. Tente novamente.');
@@ -96,12 +104,12 @@ function ResolverDashboard({ viewerUid, ...props }: DashboardProps & { viewerUid
 
   useEffect(() => {
     if (!erro || destino) return;
-    const repetir = window.setTimeout(() => { setErro(''); setTentativa(v => v + 1); }, 15000);
+    const repetir = window.setTimeout(() => { setErro(''); setTentativa(v => v + 1); }, Math.min(3000 * 2 ** tentativa, 30000));
     return () => window.clearTimeout(repetir);
-  }, [erro, destino]);
+  }, [erro, destino, tentativa]);
 
   if (destino?.modo === 'legado') return <Dashboard {...props} viewerUid={viewerUid} />;
-  if (destino?.modo === 'integrado') return <DashboardFinanceiroReal {...props} viewerUid={viewerUid} espacoId={destino.espacoId} />;
+  if (destino?.modo === 'integrado') return <DashboardFinanceiroReal {...props} viewerUid={viewerUid} espacoId={destino.espacoId} leituraInicial={destino} />;
   return <main className="app">
     <header className="cabecalho"><div className="container cabecalho-conteudo"><AppcarLogo subtitulo="Gestão do Motorista" /><div className="usuario"><IndicadorConexao estado={erro ? 'indisponivel' : 'sincronizando'} />{props.onTrocarModulo && <button type="button" className="botao discreto" onClick={props.onTrocarModulo}>Módulos</button>}</div></div></header>
     <div className="container conteudo"><section className="painel painel-carregando" aria-busy="true">
@@ -115,7 +123,7 @@ type OrigemPainel = { storage: ReturnType<typeof useGestao>; financeiro?: never 
 
 function PainelMotorista({ uid, email, readOnly = false, viewerUid, sharing, espacoSelecionado, onSelecionarEspaco, onTrocarModulo, storage, financeiro }: DashboardProps & OrigemPainel) {
   const dados = financeiro ? financeiro.dados : storage?.dados;
-  const { secao, navegar } = useNavegacaoApp(Boolean(sharing && onSelecionarEspaco));
+  const { secao, navegar, visitadas: secoesVisitadas } = useNavegacaoApp(Boolean(sharing && onSelecionarEspaco));
   const [editando, setEditando] = useState<Lancamento>();
   const [estorno, setEstorno] = useState<{ item: Lancamento; base: DadosPersistidos }>();
   const [formVersao, setFormVersao] = useState(0);
@@ -123,6 +131,12 @@ function PainelMotorista({ uid, email, readOnly = false, viewerUid, sharing, esp
   const [mes, setMes] = useState('');
   const [mensagem, setMensagem] = useState('');
   const [confirmacao, setConfirmacao] = useState<{ titulo: string; descricao: string; confirmar: string; executar: () => void }>();
+  const historico = dados?.historico ?? HISTORICO_VAZIO;
+  const resumo = useMemo(() => resumir(historico), [historico]);
+  const relatorioCaixinhas = financeiro?.caixinhas?.relatorio;
+  const totalReservadoAtestado = relatorioCaixinhas?.caixinhas.every(caixa => caixa.saldoAtestado)
+    ? relatorioCaixinhas.totalSaldoCentavos : null;
+  const saldos = useMemo(() => calcularSaldosFinanceiros(historico, totalReservadoAtestado, resumo), [historico, totalReservadoAtestado, resumo]);
   const estadoConexao: EstadoConexao | undefined = financeiro
     ? !financeiro.conectada ? 'offline'
       : financeiro.servicoDisponivel === false ? 'indisponivel'
@@ -134,10 +148,6 @@ function PainelMotorista({ uid, email, readOnly = false, viewerUid, sharing, esp
   </main>;
   if (!dados && !storage) return null;
   if (!dados) return <main className="acesso"><section className="painel"><AppcarLogo subtitulo="Carregando..." centralizado /><h1>{storage?.erro ? 'Vamos recuperar seus dados' : 'Carregando seu painel'}</h1><p role={storage?.erro ? 'alert' : 'status'}>{storage?.erro || storage?.status}</p>{storage?.erro && <button className="botao primario" onClick={storage.tentarNovamente}>Tentar novamente</button>}</section></main>;
-  const resumo = resumir(dados.historico);
-    const relatorioCaixinhas = financeiro?.caixinhas?.relatorio;
-    const saldos = calcularSaldosFinanceiros(dados.historico,
-      relatorioCaixinhas?.caixinhas.every(caixa => caixa.saldoAtestado) ? relatorioCaixinhas.totalSaldoCentavos : null);
   const bloquearEnvio = Boolean(financeiro && !financeiro.podeSalvar);
   const bloqueioDiagnostico = financeiro?.producao && !financeiro.podeSalvar
     ? !financeiro.gravavel ? 'blocked-writing-suspended'
@@ -147,21 +157,21 @@ function PainelMotorista({ uid, email, readOnly = false, viewerUid, sharing, esp
             : financeiro.ocupado ? 'blocked-operation-in-progress' : 'blocked-other'
     : undefined;
   const paraCentavos = (valor: string) => arredondarReaisParaCentavos(numero(valor));
-  const diagnosticarTurno = financeiro?.producao ? async (tentativa: string, etapa: string) => {
+  const diagnosticarTurno = financeiro?.producao ? async (tentativa: string, etapa: string, duracaoMs?: number) => {
     try {
       const token = await tokenFinanceiro(viewerUid ?? uid);
       if (!token) return;
       await fetch('/api/financeiro/diagnostico', {
         method: 'POST', credentials: 'omit', redirect: 'error', cache: 'no-store', signal: AbortSignal.timeout(5000),
         headers: { 'Content-Type': 'application/json', Authorization: `Bearer ${token}` },
-        body: JSON.stringify({ tentativa, etapa }),
+        body: JSON.stringify({ tentativa, etapa, ...(duracaoMs !== undefined && { duracaoMs }) }),
       });
     } catch { /* Diagnóstico temporário não interfere no salvamento. */ }
   } : undefined;
   const registrar = async (base: typeof dados, criarComando: () => Record<string, unknown>, tentativa?: string) => {
     setMensagem('');
     try { return await financeiro?.registrar(base, criarComando(), tentativa,
-      tentativa && diagnosticarTurno ? etapa => diagnosticarTurno(tentativa, etapa) : undefined) ?? false; }
+      tentativa && diagnosticarTurno ? diagnosticarTurno : undefined) ?? false; }
     catch (erro) { setMensagem(erro instanceof Error ? erro.message : 'Confira os valores da operação.'); return false; }
   };
   const editar = (item: Lancamento) => { setEditando(item); setFormVersao(v => v + 1); navegar('turno'); setMensagem(''); window.scrollTo({ top: 0, behavior: window.matchMedia('(prefers-reduced-motion: reduce)').matches ? 'instant' : 'smooth' }); };
@@ -249,7 +259,7 @@ function PainelMotorista({ uid, email, readOnly = false, viewerUid, sharing, esp
 
       <section id="pagina-turno" className="app-page pilha" tabIndex={-1} hidden={secao !== 'turno'} aria-labelledby="titulo-turno">
         <div className="boas-vindas"><div><p className="sobretitulo">GESTÃO DO MOTORISTA</p><h1 id="titulo-turno">Registrar turno</h1><p>Lançamento, abastecimento, quilometragem e reservas do turno.</p></div></div>
-                {!readOnly && <TurnoForm key={`${editando?.id || 'novo'}-${formVersao}-${financeiro ? 'servico' : dados._sync?.generation ?? 0}`} dados={dados} original={editando} bloquearEnvio={bloquearEnvio} bloqueioDiagnostico={bloqueioDiagnostico} onDiagnostico={diagnosticarTurno}
+                {!readOnly && (secao === 'turno' || secoesVisitadas.has('turno')) && <TurnoForm key={`${editando?.id || 'novo'}-${formVersao}-${financeiro ? 'servico' : dados._sync?.generation ?? 0}`} dados={dados} original={editando} bloquearEnvio={bloquearEnvio} bloqueioDiagnostico={bloqueioDiagnostico} onDiagnostico={diagnosticarTurno}
           onComando={financeiro && (async (form, base, tentativa) => {
             const salvo = await registrar(base, () => ({
               tipo: 'turno', ...(editando && { lancamentoId: editando.id }), data: form.data,
@@ -279,7 +289,7 @@ function PainelMotorista({ uid, email, readOnly = false, viewerUid, sharing, esp
           }, base);
           if (salvo) { setMensagem(editando ? 'Alterações salvas no turno original.' : 'Turno registrado com sucesso.'); setEditando(undefined); setFormVersao(v => v + 1); }
         }} />}
-        {!readOnly && <AvulsoForm key={`avulso-${recuperacaoVersao}-${financeiro ? 'servico' : dados._sync?.generation ?? 0}`} dados={dados} caixinhas={financeiro?.caixinhas?.relatorio.caixinhas} bloquearEnvio={bloquearEnvio}
+        {!readOnly && (secao === 'turno' || secoesVisitadas.has('turno')) && <AvulsoForm key={`avulso-${recuperacaoVersao}-${financeiro ? 'servico' : dados._sync?.generation ?? 0}`} dados={dados} caixinhas={financeiro?.caixinhas?.relatorio.caixinhas} bloquearEnvio={bloquearEnvio || Boolean(financeiro?.producao && !financeiro.caixinhas)}
           onComando={financeiro && ((form, base) => registrar(base, () => ({
             tipo: form.tipo === 'entrada' ? 'entrada' : 'retirada', data: form.data, descricao: form.nome.trim(),
             valorCentavos: paraCentavos(form.valor), ...(form.tipo !== 'entrada' && { origem: form.origem }),
@@ -290,7 +300,9 @@ function PainelMotorista({ uid, email, readOnly = false, viewerUid, sharing, esp
 
       <section id="pagina-caixinhas" className="app-page" tabIndex={-1} hidden={secao !== 'caixinhas'} aria-labelledby="titulo-caixinhas">
         <div className="boas-vindas"><div><p className="sobretitulo">GESTÃO DO MOTORISTA</p><h1 id="titulo-caixinhas">Caixinhas</h1></div></div>
-                <GestaoCaixinhas
+                {(secao === 'caixinhas' || secoesVisitadas.has('caixinhas')) && (financeiro?.producao && !financeiro.caixinhas
+          ? <section className="painel" aria-busy="true"><h2>Caixinhas</h2><p role="status">Atualizando a leitura confirmada dos saldos após a operação.</p><button type="button" className="botao secundario" onClick={() => void financeiro.atualizar()}>Verificar atualização</button></section>
+          : <GestaoCaixinhas
           dados={dados}
           readOnly={readOnly || !financeiro?.caixinhas?.acoes.length}
           motivoSomenteLeitura={readOnly ? 'Este espaço está em modo somente visualização.'
@@ -303,23 +315,23 @@ function PainelMotorista({ uid, email, readOnly = false, viewerUid, sharing, esp
             const enviado = await registrar(base, () => alteracao);
             return enviado ? 'confirmada' : false;
           } : undefined}
-        />
+        />)}
       </section>
 
       <section id="pagina-relatorios" className="app-page" tabIndex={-1} hidden={secao !== 'relatorios'} aria-labelledby="titulo-relatorios">
         <div className="boas-vindas"><div><p className="sobretitulo">GESTÃO DO MOTORISTA</p><h1 id="titulo-relatorios">Histórico e relatórios</h1></div></div>
-        <Relatorios dados={dados} caixinhas={financeiro?.caixinhas?.relatorio} onVerCaixinhas={() => navegar('caixinhas')} mes={mes} onMes={setMes} onEditar={readOnly ? undefined : editar} onExcluir={readOnly || financeiro ? undefined : pedirExclusao} onEstornar={abrirEstorno} />
+        {(secao === 'relatorios' || secoesVisitadas.has('relatorios')) && <Relatorios dados={dados} caixinhas={financeiro?.caixinhas?.relatorio} caixinhasEmRevisao={Boolean(financeiro?.producao && !financeiro.caixinhas)} onVerCaixinhas={() => navegar('caixinhas')} mes={mes} onMes={setMes} onEditar={readOnly ? undefined : editar} onExcluir={readOnly || financeiro ? undefined : pedirExclusao} onEstornar={abrirEstorno} />}
       </section>
 
       <section id="pagina-custos-fixos" className="app-page" tabIndex={-1} hidden={secao !== 'custos-fixos'} aria-labelledby="titulo-custos-fixos">
         <div className="boas-vindas"><div><p className="sobretitulo">GESTÃO DO MOTORISTA</p><h1 id="titulo-custos-fixos">Custos fixos</h1></div></div>
-        <CustosFixos key={`${recuperacaoVersao}-${financeiro ? 'servico' : dados._sync?.generation ?? 0}`}
+        {(secao === 'custos-fixos' || secoesVisitadas.has('custos-fixos')) && <CustosFixos key={`${recuperacaoVersao}-${financeiro ? 'servico' : dados._sync?.generation ?? 0}`}
         itens={dados.custosFixos} versao={dados._sync} readOnly={readOnly || Boolean(financeiro && !financeiro.producao)}
         bloquearEnvio={bloquearEnvio} onComando={financeiro?.producao ? (itens, base) => registrar({ ...dados, _sync: base }, () => ({
           tipo: 'custos-fixos',
           itens: itens.map(({ id, nome, valorMensal, cor }) => ({ id, nome, valorMensalCentavos: reaisParaCentavos(valorMensal), ...(cor && { cor }) })),
         })) : undefined}
-        onSalvar={(custosFixos, base) => { const salvo = storage?.atualizar(d => ({ ...d, custosFixos }), { ...dados, custosFixos: base }); if (salvo) setMensagem('Custos salvos localmente. Os turnos antigos mantêm o rateio original.'); return Boolean(salvo); }} />
+        onSalvar={(custosFixos, base) => { const salvo = storage?.atualizar(d => ({ ...d, custosFixos }), { ...dados, custosFixos: base }); if (salvo) setMensagem('Custos salvos localmente. Os turnos antigos mantêm o rateio original.'); return Boolean(salvo); }} />}
       </section>
 
       {sharing && espacoSelecionado !== undefined && onSelecionarEspaco && <section id="pagina-espacos" className="app-page" tabIndex={-1} hidden={secao !== 'espacos'} aria-labelledby="titulo-espacos">
@@ -334,7 +346,7 @@ function PainelMotorista({ uid, email, readOnly = false, viewerUid, sharing, esp
           ? <button type="button" className="botao secundario" onClick={alternarTema}>Ativar modo {dados.modoEscuro ? 'claro' : 'escuro'}</button>
           : <p className="nota">A aparência deste espaço compartilhado é controlada pelo proprietário.</p>}</section>}
         {!readOnly && <section className="painel pilha compacta" aria-labelledby="titulo-backup"><h2 id="titulo-backup">Backup</h2><p>Exporte uma cópia dos dados financeiros em uso.</p><button className="botao secundario" type="button" onClick={exportar}>Exportar backup</button></section>}
-        {!readOnly && (viewerUid || storage) && <section className="painel pilha compacta" aria-labelledby="titulo-perfil"><h2 id="titulo-perfil">Perfil e veículo</h2><CadastroMotorista uid={viewerUid ?? uid} email={email} tema={dados.modoEscuro ? 'escuro' : 'claro'} /></section>}
+        {!readOnly && (viewerUid || storage) && <section className="painel pilha compacta" aria-labelledby="titulo-perfil"><h2 id="titulo-perfil">Perfil e veículo</h2>{(secao === 'configuracoes' || secoesVisitadas.has('configuracoes')) && <CadastroMotorista uid={viewerUid ?? uid} email={email} tema={dados.modoEscuro ? 'escuro' : 'claro'} />}</section>}
         <Lembrete key={`lembrete-${recuperacaoVersao}-${dados._sync?.generation ?? 0}`} inicial={dados.lembrete} readOnly={readOnly || Boolean(financeiro && (!financeiro.producao || bloquearEnvio))} onSalvar={salvarLembrete} />
         {financeiro?.producao && !readOnly && <RecuperacaoFilaLegada financeiro={financeiro} />}
         {storage && <div className="barra-status"><span className="ponto" /><p role="status">{storage.status}</p><button type="button" className="botao discreto" onClick={storage.tentarNovamente}>Verificar sincronização</button></div>}
@@ -362,12 +374,12 @@ export default function Home() {
 }
 
 function AuthenticatedApp({ sessao }: { sessao: { uid: string; email: string | null } }) {
-  const sharing = useCompartilhamento(sessao.uid, sessao.email);
   const [espaco, setEspaco] = useState<EspacoSelecionado>('proprio');
   const [verificacaoFinanceiro, setVerificacaoFinanceiro] = useState<{
     uid: string; hashEsperado: string; autorizado: boolean;
   } | null>(null);
   const [modulo, setModulo] = useState<'selecao' | 'motorista' | 'familiar'>('selecao');
+  const sharing = useCompartilhamento(sessao.uid, sessao.email, modulo === 'motorista');
 
   const espacoAtivo = espaco !== 'proprio' && sharing.ativos.some(convite => convite.ownerUid === espaco) ? espaco : 'proprio';
   const compartilhado = espacoAtivo !== 'proprio' ? sharing.ativos.find(convite => convite.ownerUid === espacoAtivo) : undefined;

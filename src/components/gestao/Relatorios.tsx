@@ -1,3 +1,6 @@
+'use client';
+
+import { useMemo } from 'react';
 import { dataISO, decimal, moeda, resultado, resumir, type DadosPersistidos, type Lancamento } from '@/lib/gestao';
 import { sinalSaldo } from './saldo';
 import PendenciasConciliacao from './PendenciasConciliacao';
@@ -19,19 +22,34 @@ export function Historico({ itens, onEditar, onExcluir, onEstornar }: { itens: L
   </section>;
 }
 
-export default function Relatorios({ dados, caixinhas, onVerCaixinhas, mes, onMes, onEditar, onExcluir, onEstornar }: {
+export default function Relatorios({ dados, caixinhas, caixinhasEmRevisao = false, onVerCaixinhas, mes, onMes, onEditar, onExcluir, onEstornar }: {
   dados: DadosPersistidos; caixinhas?: LeituraCaixinhas['relatorio']; onVerCaixinhas?: () => void;
+  caixinhasEmRevisao?: boolean;
   mes: string; onMes: (mes: string) => void; onEditar?: (item: Lancamento) => void; onExcluir?: (item: Lancamento) => void; onEstornar?: (item: Lancamento) => void;
 }) {
-  const itens = dados.historico.filter(h => !mes || dataISO(h.data).startsWith(mes));
-  const r = resumir(itens);
-  const acumulado = resumir(dados.historico);
-  const nomes: Record<string, string> = { reserva1: dados.nomeReserva1, reserva2: dados.nomeReserva2, reserva3: dados.nomeReserva3, ...Object.fromEntries(dados.custosFixos.map(c => [c.id, c.nome])) };
-  const porMes: Record<string, Lancamento[]> = {}, porAno: Record<string, Lancamento[]> = {};
-  dados.historico.forEach(h => {
-    const iso = dataISO(h.data), mes = iso.slice(0, 7), ano = iso.slice(0, 4);
-    (porMes[mes] ??= []).push(h); (porAno[ano] ??= []).push(h);
-  });
+  const { itens, r, acumulado, nomes, grupos } = useMemo(() => {
+    const historico = dados.historico;
+    const itens = historico.filter(h => !mes || dataISO(h.data).startsWith(mes));
+    const acumulado = resumir(historico);
+    const r = mes ? resumir(itens) : acumulado;
+    const nomes: Record<string, string> = {
+      reserva1: dados.nomeReserva1, reserva2: dados.nomeReserva2, reserva3: dados.nomeReserva3,
+      ...Object.fromEntries(dados.custosFixos.map(c => [c.id, c.nome])),
+    };
+    const porMes: Record<string, Lancamento[]> = {}, porAno: Record<string, Lancamento[]> = {};
+    historico.forEach(h => {
+      const iso = dataISO(h.data), chaveMes = iso.slice(0, 7), chaveAno = iso.slice(0, 4);
+      (porMes[chaveMes] ??= []).push(h); (porAno[chaveAno] ??= []).push(h);
+    });
+    const resumirPeriodos = (periodos: Record<string, Lancamento[]>) => Object.entries(periodos)
+      .map(([periodo, registros]) => ({ periodo, total: resumir(registros) }))
+      .sort((a, b) => b.periodo.localeCompare(a.periodo));
+    const grupos = [
+      { titulo: 'Resultados por mês', totais: resumirPeriodos(porMes) },
+      { titulo: 'Resultados por ano', totais: resumirPeriodos(porAno) },
+    ];
+    return { itens, r, acumulado, nomes, grupos };
+  }, [dados.historico, dados.nomeReserva1, dados.nomeReserva2, dados.nomeReserva3, dados.custosFixos, mes]);
   return <div className="pilha">
     <section className="painel filtro"><div><p className="sobretitulo">VISÃO DO SEU TRABALHO</p><h2>Relatórios</h2></div><label className="campo"><span>Filtrar por mês</span><input type="month" value={mes} onChange={e => onMes(e.currentTarget.value)} /></label><button className="botao secundario" type="button" onClick={() => onMes('')}>Todo o período</button></section>
     <div className="grade-metricas">
@@ -52,11 +70,15 @@ export default function Relatorios({ dados, caixinhas, onVerCaixinhas, mes, onMe
       </div>
       {caixinhas.totalPendencias > 0 && <p>Movimentações para revisar ({caixinhas.totalPendencias}).</p>}
       {onVerCaixinhas && <button type="button" className="botao secundario" onClick={onVerCaixinhas}>Ver caixinhas</button>}
+    </section> : caixinhasEmRevisao ? <section className="painel pilha compacta">
+      <h2>Reservas e caixinhas acumuladas</h2>
+      <p className="ajuda">A leitura confirmada dos saldos está sendo atualizada. Os valores permanecem em revisão até a resposta do servidor.</p>
+      {onVerCaixinhas && <button type="button" className="botao secundario" onClick={onVerCaixinhas}>Ver caixinhas</button>}
     </section> : <>
       <section className="painel"><h2>Reservas e caixinhas acumuladas</h2><p className="ajuda">Saldo de todo o histórico, já descontadas as retiradas.</p><div className="grade-custos reservas-acumuladas">{Object.entries(acumulado.caixinhas).map(([id, valor]) => <div className="custo-item reserva-acumulada" key={id} style={{ borderTopColor: dados.custosFixos.find(c => c.id === id)?.cor || undefined }}><span>{nomes[id] || 'Caixinha anterior'}</span><strong data-saldo={sinalSaldo(valor)}>{moeda(valor)}</strong></div>)}{Object.entries(acumulado.reservas).map(([id, r]) => <div className="custo-item reserva-acumulada" key={id}><span>{r.nome}</span><strong data-saldo={sinalSaldo(r.valor)}>{moeda(r.valor)}</strong></div>)}</div>{!dados.historico.length && <p className="vazio">As reservas aparecerão depois de salvar um turno.</p>}</section>
       <PendenciasConciliacao dados={dados} />
     </>}
     <Historico itens={itens} onEditar={onEditar} onExcluir={onExcluir} onEstornar={onEstornar} />
-    {[['Resultados por mês', porMes], ['Resultados por ano', porAno]] .map(([titulo, grupos]) => <section className="painel" key={String(titulo)}><h2>{String(titulo)}</h2><div className="tabela-scroll" tabIndex={0} role="region" aria-label={String(titulo)}><table><caption className="somente-leitor">{String(titulo)}</caption><thead><tr><th scope="col">Período</th><th scope="col">Dias</th><th scope="col">Faturamento</th><th scope="col">Despesas e reservas</th><th scope="col">Saldo líquido</th></tr></thead><tbody>{Object.entries(grupos).sort(([a], [b]) => b.localeCompare(a)).map(([periodo, itens]) => { const total = resumir(itens as Lancamento[]); return <tr key={periodo}><td>{periodo}</td><td>{total.dias}</td><td>{moeda(total.faturamento)}</td><td>{moeda(total.despesas)}</td><td data-saldo={sinalSaldo(total.liquido)}>{moeda(total.liquido)}</td></tr>; })}</tbody></table></div></section>)}
+    {grupos.map(({ titulo, totais }) => <section className="painel" key={titulo}><h2>{titulo}</h2><div className="tabela-scroll" tabIndex={0} role="region" aria-label={titulo}><table><caption className="somente-leitor">{titulo}</caption><thead><tr><th scope="col">Período</th><th scope="col">Dias</th><th scope="col">Faturamento</th><th scope="col">Despesas e reservas</th><th scope="col">Saldo líquido</th></tr></thead><tbody>{totais.map(({ periodo, total }) => <tr key={periodo}><td>{periodo}</td><td>{total.dias}</td><td>{moeda(total.faturamento)}</td><td>{moeda(total.despesas)}</td><td data-saldo={sinalSaldo(total.liquido)}>{moeda(total.liquido)}</td></tr>)}</tbody></table></div></section>)}
   </div>;
 }

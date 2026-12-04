@@ -116,7 +116,7 @@ export function rateioCustosFixosEmCentavos(custos: CustoFixoItem[], data: strin
   }));
 }
 
-export function calcularTurno(form: TurnoFormulario, custos: CustoFixoItem[], original?: Lancamento, historico: Lancamento[] = []) {
+export function calcularTurno(form: TurnoFormulario, custos: CustoFixoItem[], original?: Lancamento, historico: Lancamento[] = [], diaJaRateadoConhecido?: boolean) {
   const [ano, mes] = form.data.split('-').map(Number);
   const dias = diasTrabalhoNoMes(ano, mes - 1);
   const faturamentoCentavos = arredondarReaisParaCentavos(numero(form.faturamento));
@@ -130,7 +130,7 @@ export function calcularTurno(form: TurnoFormulario, custos: CustoFixoItem[], or
   const temMovimento = Boolean(original) || [faturamentoCentavos, combustivelCentavos, kmTotalCentesimos,
     reserva1Centavos, reserva2Centavos, ...reservasCentavos].some(v => v > 0);
   const data = dataBR(form.data);
-  const diaJaRateado = historico.some(h => h.id !== original?.id && !h.estornadoPor && h.tipo === 'turno'
+  const diaJaRateado = diaJaRateadoConhecido ?? historico.some(h => h.id !== original?.id && !h.estornadoPor && h.tipo === 'turno'
     && h.data === data && (h.custosFixosDia > 0 || Object.values(h.detalheCustosFixosDia ?? {}).some(v => v !== 0)));
   const detalheCentavos = original
     ? Object.fromEntries(Object.entries(original.detalheCustosFixosDia ?? {})
@@ -241,11 +241,10 @@ export function resumir(historico: Lancamento[]) {
   return { faturamento, despesas, liquido, combustivel, km, litros, dias: dias.size, caixinhas, reservas };
 }
 
-export function calcularSaldosFinanceiros(historico: Lancamento[], saldoReservadoCentavos?: number | null) {
-  const dados = resumir(historico);
-  const principalCentavos = somarHistoricoEmCentavos(
-    historico.filter(h => !h.estornadoPor).map(h => resultado(h).liquido),
-  );
+export function calcularSaldosFinanceiros(historico: Lancamento[], saldoReservadoCentavos?: number | null,
+  resumoConhecido?: ReturnType<typeof resumir>) {
+  const dados = resumoConhecido ?? resumir(historico);
+  const principalCentavos = reaisParaCentavos(dados.liquido);
   const reservadoCentavos = saldoReservadoCentavos === undefined
     ? somarHistoricoEmCentavos([
       ...Object.values(dados.caixinhas),

@@ -58,19 +58,23 @@ export async function GET(req: Request) {
 }
 
 export async function POST(req: Request) {
+  const inicioRequisicao = Date.now();
   const tentativa = req.headers.get('x-appcar-turno-attempt');
   const tentativaValida = tentativa && /^[0-9a-f]{8}-[0-9a-f]{4}-4[0-9a-f]{3}-[89ab][0-9a-f]{3}-[0-9a-f]{12}$/.test(tentativa)
     ? tentativa : undefined;
   try {
     const comando = await lerComando(req);
     const recibo = await gravarFinanceiroReal(req.headers.get('authorization') ?? undefined,
-      req.headers.get('x-appcar-conta-fila'), new URL(req.url).searchParams.get('espaco') ?? '', comando);
-    if (tentativaValida) console.info('[turno-api]', { tentativa: tentativaValida, status: 200, resultado: 'confirmado' });
+      req.headers.get('x-appcar-conta-fila'), new URL(req.url).searchParams.get('espaco') ?? '', comando, true);
+    if (tentativaValida) console.info('[turno-api]', {
+      tentativa: tentativaValida, status: 200, resultado: 'confirmado', duracaoMs: Date.now() - inicioRequisicao,
+    });
     return responder(recibo);
   } catch (erro) {
     if (tentativaValida) console.warn('[turno-api]', {
       tentativa: tentativaValida, status: erro instanceof ErroServico ? erro.status : 503,
       codigo: erro instanceof ErroServico ? erro.codigo ?? 'rejeitado' : 'erro-interno',
+      duracaoMs: Date.now() - inicioRequisicao,
       errorName: erro instanceof Error ? erro.name.slice(0, 80) : typeof erro,
     });
     return falha(erro);
