@@ -44,6 +44,7 @@ function Lembrete({ inicial, onSalvar, readOnly = false }: { inicial: string; on
 
 type DashboardProps = {
   uid: string; email: string | null; readOnly?: boolean; viewerUid?: string;
+  authStateMs?: number; dashboardLoadMs?: number; dashboardRequestId?: string;
   sharing?: EstadoCompartilhamento; espacoSelecionado?: EspacoSelecionado;
   onSelecionarEspaco?: (ownerUid: EspacoSelecionado) => void;
   onTrocarModulo?: () => void;
@@ -76,15 +77,21 @@ function DashboardFinanceiroReal({ espacoId, leituraInicial, viewerUid, ...props
 
 function ResolverDashboard({ viewerUid, ...props }: DashboardProps & { viewerUid: string }) {
   const [destino, setDestino] = useState<{ modo: 'legado' } | ({ modo: 'integrado' } & LeituraFinanceiraInicial)>();
+  const [medicaoInicial, setMedicaoInicial] = useState<{ requestId: string; duracaoMs: number }>();
   const [erro, setErro] = useState('');
   const [tentativa, setTentativa] = useState(0);
   useEffect(() => {
     const abortar = new AbortController();
+    const requestId = crypto.randomUUID();
+    const inicio = performance.now();
     void (async () => {
       const token = await tokenFinanceiro(viewerUid);
       if (!token) throw new Error('Sessão indisponível.');
       const resposta = await fetch(`/api/financeiro?titular=${encodeURIComponent(props.uid)}`, {
-        headers: { Authorization: `Bearer ${token}` }, cache: 'no-store', redirect: 'error',
+        headers: {
+          Authorization: `Bearer ${token}`, 'X-Appcar-Request-Id': requestId,
+          ...(props.authStateMs !== undefined && { 'X-Appcar-Auth-State-Ms': String(props.authStateMs) }),
+        }, cache: 'no-store', redirect: 'error',
         signal: AbortSignal.any([abortar.signal, AbortSignal.timeout(12000)]),
       });
       if (!resposta.ok) throw new Error('Destino financeiro indisponível.');
@@ -94,13 +101,14 @@ function ResolverDashboard({ viewerUid, ...props }: DashboardProps & { viewerUid
       else if (corpo.modo === 'integrado' && typeof corpo.espacoId === 'string'
           && corpo.financeiro?._sync && Array.isArray(corpo.financeiro.historico)
           && Array.isArray(corpo.financeiro.custosFixos) && corpo.caixinhas?.relatorio) {
+        setMedicaoInicial({ requestId, duracaoMs: Math.min(120_000, Math.max(0, Math.round(performance.now() - inicio))) });
         setDestino(corpo as { modo: 'integrado' } & LeituraFinanceiraInicial);
       } else throw new Error('Destino financeiro inválido.');
     })().catch(() => {
       if (!abortar.signal.aborted) setErro('Não foi possível confirmar o destino financeiro. Tente novamente.');
     });
     return () => abortar.abort();
-  }, [props.uid, viewerUid, tentativa]);
+  }, [props.uid, viewerUid, tentativa, props.authStateMs]);
 
   useEffect(() => {
     if (!erro || destino) return;
@@ -109,7 +117,8 @@ function ResolverDashboard({ viewerUid, ...props }: DashboardProps & { viewerUid
   }, [erro, destino, tentativa]);
 
   if (destino?.modo === 'legado') return <Dashboard {...props} viewerUid={viewerUid} />;
-  if (destino?.modo === 'integrado') return <DashboardFinanceiroReal {...props} viewerUid={viewerUid} espacoId={destino.espacoId} leituraInicial={destino} />;
+  if (destino?.modo === 'integrado') return <DashboardFinanceiroReal {...props} viewerUid={viewerUid} espacoId={destino.espacoId}
+    leituraInicial={destino} dashboardLoadMs={medicaoInicial?.duracaoMs} dashboardRequestId={medicaoInicial?.requestId} />;
   return <main className="app">
     <header className="cabecalho"><div className="container cabecalho-conteudo"><AppcarLogo subtitulo="Gestão do Motorista" /><div className="usuario"><IndicadorConexao estado={erro ? 'indisponivel' : 'sincronizando'} />{props.onTrocarModulo && <button type="button" className="botao discreto" onClick={props.onTrocarModulo}>Módulos</button>}</div></div></header>
     <div className="container conteudo"><section className="painel painel-carregando" aria-busy="true">
@@ -121,7 +130,8 @@ function ResolverDashboard({ viewerUid, ...props }: DashboardProps & { viewerUid
 type OrigemPainel = { storage: ReturnType<typeof useGestao>; financeiro?: never }
   | { financeiro: ReturnType<typeof useFinanceiroIntegrado>; storage?: never };
 
-function PainelMotorista({ uid, email, readOnly = false, viewerUid, sharing, espacoSelecionado, onSelecionarEspaco, onTrocarModulo, storage, financeiro }: DashboardProps & OrigemPainel) {
+function PainelMotorista({ uid, email, readOnly = false, viewerUid, authStateMs, dashboardLoadMs, dashboardRequestId,
+  sharing, espacoSelecionado, onSelecionarEspaco, onTrocarModulo, storage, financeiro }: DashboardProps & OrigemPainel) {
   const dados = financeiro ? financeiro.dados : storage?.dados;
   const { secao, navegar, visitadas: secoesVisitadas } = useNavegacaoApp(Boolean(sharing && onSelecionarEspaco));
   const [editando, setEditando] = useState<Lancamento>();
@@ -164,7 +174,13 @@ function PainelMotorista({ uid, email, readOnly = false, viewerUid, sharing, esp
       await fetch('/api/financeiro/diagnostico', {
         method: 'POST', credentials: 'omit', redirect: 'error', cache: 'no-store', signal: AbortSignal.timeout(5000),
         headers: { 'Content-Type': 'application/json', Authorization: `Bearer ${token}` },
-        body: JSON.stringify({ tentativa, etapa, ...(duracaoMs !== undefined && { duracaoMs }) }),
+        body: JSON.stringify({ tentativa, etapa, ...(duracaoMs !== undefined && { duracaoMs }),
+          ...(etapa === 'click' && authStateMs !== undefined && Number.isSafeInteger(authStateMs)
+            && authStateMs >= 0 && authStateMs <= 120_000 && { authStateMs }),
+          ...(etapa === 'click' && dashboardLoadMs !== undefined && Number.isSafeInteger(dashboardLoadMs)
+            && dashboardLoadMs >= 0 && dashboardLoadMs <= 120_000 && { dashboardLoadMs }),
+          ...(etapa === 'click' && dashboardRequestId && { dashboardRequestId }),
+        }),
       });
     } catch { /* Diagnóstico temporário não interfere no salvamento. */ }
   } : undefined;
@@ -363,17 +379,26 @@ function PainelMotorista({ uid, email, readOnly = false, viewerUid, sharing, esp
 }
 
 export default function Home() {
-  const [sessao, setSessao] = useState<{ uid: string; email: string | null } | null>();
+  const [sessao, setSessao] = useState<{ uid: string; email: string | null; authStateMs?: number } | null>();
   const [erro, setErro] = useState('');
-  useEffect(() => onAuthStateChanged(auth, (usuario: User | null) => {
-    setSessao(usuario && !usuario.isAnonymous ? { uid: usuario.uid, email: usuario.email } : null);
-  }, (falha: Error) => { setErro(falha.message); setSessao(null); }), []);
+  useEffect(() => {
+    const inicio = performance.now();
+    let primeiraEmissao = true;
+    return onAuthStateChanged(auth, (usuario: User | null) => {
+      const medirEstadoInicial = primeiraEmissao;
+      primeiraEmissao = false;
+      const authStateMs = medirEstadoInicial
+        ? Math.min(120_000, Math.max(0, Math.round(performance.now() - inicio))) : undefined;
+      setSessao(usuario && !usuario.isAnonymous
+        ? { uid: usuario.uid, email: usuario.email, ...(authStateMs !== undefined && { authStateMs }) } : null);
+    }, (falha: Error) => { setErro(falha.message); setSessao(null); });
+  }, []);
   if (sessao === undefined) return <main className="acesso"><p role="status">Verificando sua conta…</p></main>;
   if (!sessao) return <>{erro && <p role="alert" className="mensagem erro">Não foi possível verificar a sessão. Tente entrar novamente.</p>}<AuthGate /></>;
   return <AuthenticatedApp key={sessao.uid} sessao={sessao} />;
 }
 
-function AuthenticatedApp({ sessao }: { sessao: { uid: string; email: string | null } }) {
+function AuthenticatedApp({ sessao }: { sessao: { uid: string; email: string | null; authStateMs?: number } }) {
   const [espaco, setEspaco] = useState<EspacoSelecionado>('proprio');
   const [verificacaoFinanceiro, setVerificacaoFinanceiro] = useState<{
     uid: string; hashEsperado: string; autorizado: boolean;
@@ -456,6 +481,7 @@ function AuthenticatedApp({ sessao }: { sessao: { uid: string; email: string | n
       key={`${sessao.uid}-${espacoAtivo}`}
       uid={compartilhado?.ownerUid || sessao.uid}
       email={sessao.email}
+      authStateMs={sessao.authStateMs}
       readOnly={Boolean(compartilhado)}
       viewerUid={sessao.uid}
       sharing={sharing}

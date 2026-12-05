@@ -19,18 +19,34 @@ const nomeApp = 'appcar-financeiro-producao';
 type Registro = Record<string, unknown>;
 let validacaoOidc: Promise<unknown> | undefined;
 let proximaValidacao = 0;
+let primeiraOperacaoFinanceiraNaInstancia = true;
 
 type MedidasTransacao = { leituraMs: number; processamentoMs: number; leiturasAtivas: number; inicioLeitura?: number };
+type MedidasAutenticacao = {
+  credencialVercelMs?: number; firebaseAdminMs?: number; validacaoCredencialGoogleMs?: number; verifyIdTokenMs?: number;
+};
+type MetricasCliente = { requestId?: string; authStateMs?: number };
 
 function arredondarMs(valor: number) { return Math.max(0, Math.round(valor)); }
 
 function relatarDesempenho(fluxo: string, autenticacaoMs: number, inicioTransacao: number, sucesso: boolean,
-  execucoesTransacao: number, medidas: MedidasTransacao) {
+  execucoesTransacao: number, medidas: MedidasTransacao, medidasAutenticacao: MedidasAutenticacao,
+  primeiraOperacaoNaInstancia: boolean, metricasCliente?: MetricasCliente) {
   console.info('[financeiro-performance]', {
     fluxo, autenticacaoMs: arredondarMs(autenticacaoMs), leituraMs: arredondarMs(medidas.leituraMs),
     processamentoMs: arredondarMs(medidas.processamentoMs),
     transacaoFinanceiraMs: arredondarMs(performance.now() - inicioTransacao), sucesso,
     tentativasTransacao: execucoesTransacao, repeticoesTransacao: Math.max(0, execucoesTransacao - 1),
+    autenticacaoEtapasMs: {
+      credencialVercel: arredondarMs(medidasAutenticacao.credencialVercelMs ?? 0),
+      firebaseAdmin: arredondarMs(medidasAutenticacao.firebaseAdminMs ?? 0),
+      validacaoCredencialGoogle: arredondarMs(medidasAutenticacao.validacaoCredencialGoogleMs ?? 0),
+      verifyIdTokenComRevogacao: arredondarMs(medidasAutenticacao.verifyIdTokenMs ?? 0),
+    },
+    primeiraOperacaoNaInstancia, processUptimeMs: Math.round(process.uptime() * 1000),
+    ...(process.env.VERCEL_REGION && { functionRegion: process.env.VERCEL_REGION }),
+    ...(metricasCliente?.requestId && { clientRequestId: metricasCliente.requestId }),
+    ...(metricasCliente?.authStateMs !== undefined && { authStateMs: metricasCliente.authStateMs }),
   });
 }
 
@@ -89,7 +105,7 @@ async function prepararCredencialVercel() {
   renameSync(temporario, caminhoToken);
 }
 
-async function infraestrutura() {
+async function infraestrutura(medidas?: MedidasAutenticacao) {
   if (process.env.NODE_ENV !== 'production'
       || (process.env.VERCEL_ENV && process.env.VERCEL_ENV !== 'production')
       || process.env.APPCAR_FINANCEIRO_PRODUCAO !== '1' || process.env.APPCAR_FIREBASE_PROJECT_ID !== projeto
@@ -97,10 +113,16 @@ async function infraestrutura() {
     throw new ErroServico(503, 'Serviço financeiro de produção desabilitado.');
   }
 
+  let inicioEtapa = performance.now();
   await prepararCredencialVercel();
+  if (medidas) medidas.credencialVercelMs = performance.now() - inicioEtapa;
+  inicioEtapa = performance.now();
   const app = getApps().find(item => item.name === nomeApp)
     ?? initializeApp({ projectId: projeto, credential: applicationDefault() }, nomeApp);
   if (app.options.projectId !== projeto) throw new ErroServico(503, 'Projeto financeiro divergente.');
+  const adminAuth = getAuth(app);
+  const db = getFirestore(app);
+  if (medidas) medidas.firebaseAdminMs = performance.now() - inicioEtapa;
   if (process.env.VERCEL_ENV === 'production') {
     if (!validacaoOidc || Date.now() >= proximaValidacao) {
       proximaValidacao = Date.now() + 30_000;
@@ -110,11 +132,12 @@ async function infraestrutura() {
         throw new ErroServico(503, 'A identidade do serviço financeiro não pôde ser validada.', 'oidc-indisponivel');
       });
     }
+    inicioEtapa = performance.now();
     await validacaoOidc;
+    if (medidas) medidas.validacaoCredencialGoogleMs = performance.now() - inicioEtapa;
   }
-  const adminAuth = getAuth(app);
   return {
-    db: getFirestore(app),
+    db,
     agora: FieldValue.serverTimestamp,
     autenticar: criarAutenticadorFirebase({
       async verifyIdToken(token, revogacao) {
@@ -128,13 +151,21 @@ async function infraestrutura() {
   };
 }
 
-async function autenticarRequisicao(cabecalho: string | undefined) {
-  const infra = await infraestrutura();
+async function autenticarRequisicao(cabecalho: string | undefined, medidas?: MedidasAutenticacao) {
+  const infra = await infraestrutura(medidas);
+  const inicioVerificacao = performance.now();
   try {
     const { uid } = await infra.autenticar(cabecalho);
     if (!uidValido(uid)) throw new Error('UID inválido.');
     return { ...infra, uid };
   } catch { throw new ErroServico(401, 'Sessão inválida ou revogada.'); }
+  finally { if (medidas) medidas.verifyIdTokenMs = performance.now() - inicioVerificacao; }
+}
+
+function consumirPrimeiraOperacaoFinanceira() {
+  const primeira = primeiraOperacaoFinanceiraNaInstancia;
+  primeiraOperacaoFinanceiraNaInstancia = false;
+  return primeira;
 }
 
 const etapasDiagnosticoTurno = new Set([
@@ -146,26 +177,37 @@ const etapasDiagnosticoTurno = new Set([
   'blocked-duplicate-identifiers',
   'auth-client', 'confirmation-client', 'ui-update-client',
 ]);
-const etapasComDuracao = new Set(['auth-client', 'confirmation-client', 'ui-update-client']);
+const etapasComDuracao = new Set(['request-start', 'auth-client', 'confirmation-client', 'ui-update-client']);
 
 export async function registrarDiagnosticoTurnoReal(authorization: string | undefined, entrada: unknown) {
   await autenticarRequisicao(authorization);
   if (!entrada || typeof entrada !== 'object' || Array.isArray(entrada)) throw new ErroServico(400, 'Diagnóstico inválido.');
   const evento = entrada as Record<string, unknown>;
   const chaves = Object.keys(evento);
-  if ((chaves.length !== 2 && chaves.length !== 3)
-      || chaves.some(chave => !['tentativa', 'etapa', 'duracaoMs'].includes(chave))
+  const metricasIniciais = ['authStateMs', 'dashboardLoadMs', 'dashboardRequestId'];
+  if (chaves.length < 2 || chaves.length > 6
+      || chaves.some(chave => !['tentativa', 'etapa', 'duracaoMs', ...metricasIniciais].includes(chave))
       || !uuidFinanceiro.test(String(evento.tentativa))
       || typeof evento.etapa !== 'string' || !etapasDiagnosticoTurno.has(evento.etapa)) {
     throw new ErroServico(400, 'Diagnóstico inválido.');
   }
-  if (chaves.length === 3 && (!etapasComDuracao.has(evento.etapa) || !Number.isFinite(evento.duracaoMs)
+  if (evento.duracaoMs !== undefined && (!etapasComDuracao.has(evento.etapa) || !Number.isFinite(evento.duracaoMs)
       || !Number.isInteger(evento.duracaoMs) || (evento.duracaoMs as number) < 0 || (evento.duracaoMs as number) > 120_000)) {
+    throw new ErroServico(400, 'Diagnóstico inválido.');
+  }
+  const temMetricasIniciais = metricasIniciais.some(chave => evento[chave] !== undefined);
+  if (temMetricasIniciais && (evento.etapa !== 'click'
+      || (evento.authStateMs !== undefined && (!Number.isSafeInteger(evento.authStateMs) || (evento.authStateMs as number) < 0 || (evento.authStateMs as number) > 120_000))
+      || (evento.dashboardLoadMs !== undefined && (!Number.isSafeInteger(evento.dashboardLoadMs) || (evento.dashboardLoadMs as number) < 0 || (evento.dashboardLoadMs as number) > 120_000))
+      || (evento.dashboardRequestId !== undefined && !uuidFinanceiro.test(String(evento.dashboardRequestId))))) {
     throw new ErroServico(400, 'Diagnóstico inválido.');
   }
   console.info('[diagnostico-turno]', {
     tentativa: evento.tentativa, etapa: evento.etapa,
-    ...(chaves.length === 3 && { duracaoMs: evento.duracaoMs }),
+    ...(evento.duracaoMs !== undefined && { duracaoMs: evento.duracaoMs }),
+    ...(evento.authStateMs !== undefined && { authStateMs: evento.authStateMs }),
+    ...(evento.dashboardLoadMs !== undefined && { dashboardLoadMs: evento.dashboardLoadMs }),
+    ...(evento.dashboardRequestId !== undefined && { dashboardRequestId: evento.dashboardRequestId }),
   });
   return { registrado: true };
 }
@@ -189,9 +231,12 @@ function versaoValida(dados: Registro | undefined) {
     && typeof sync.revision === 'number' && Number.isSafeInteger(sync.revision) && sync.revision >= 0;
 }
 
-export async function consultarFinanceiroReal(authorization: string | undefined, titular: string | null, resolverDestino = false) {
+export async function consultarFinanceiroReal(authorization: string | undefined, titular: string | null, resolverDestino = false,
+  metricasCliente?: MetricasCliente) {
+  const primeiraOperacaoNaInstancia = consumirPrimeiraOperacaoFinanceira();
+  const medidasAutenticacao: MedidasAutenticacao = {};
   const inicioAutenticacao = performance.now();
-  const { db, uid } = await autenticarRequisicao(authorization);
+  const { db, uid } = await autenticarRequisicao(authorization, medidasAutenticacao);
   const autenticacaoMs = performance.now() - inicioAutenticacao;
   const owner = titular ?? uid;
   if (!uidValido(owner)) throw new ErroServico(400, 'Espaço inválido.');
@@ -247,10 +292,12 @@ export async function consultarFinanceiroReal(authorization: string | undefined,
       medidas.processamentoMs += Math.max(0, performance.now() - inicioProcessamento - (medidas.leituraMs - leituraInicial));
     }
   });
-  relatarDesempenho(resolverDestino ? 'resolver-destino' : 'consulta-financeira', autenticacaoMs, inicioTransacao, true, execucoesTransacao, medidas);
+  relatarDesempenho(resolverDestino ? 'resolver-destino' : 'consulta-financeira', autenticacaoMs, inicioTransacao, true,
+    execucoesTransacao, medidas, medidasAutenticacao, primeiraOperacaoNaInstancia, metricasCliente);
   return resultado;
   } catch (erro) {
-    relatarDesempenho(resolverDestino ? 'resolver-destino' : 'consulta-financeira', autenticacaoMs, inicioTransacao, false, execucoesTransacao, medidas);
+    relatarDesempenho(resolverDestino ? 'resolver-destino' : 'consulta-financeira', autenticacaoMs, inicioTransacao, false,
+      execucoesTransacao, medidas, medidasAutenticacao, primeiraOperacaoNaInstancia, metricasCliente);
     throw erro;
   }
 }
@@ -276,8 +323,10 @@ export async function consultarOperacaoFinanceiraReal(authorization: string | un
 export async function gravarFinanceiroReal(authorization: string | undefined, contaFila: string | null,
   espacoId: string, entrada: unknown, incluirFinanceiroNoRecibo = false) {
   if (!uuidFinanceiro.test(espacoId)) throw new ErroServico(400, 'Espaço inválido.');
+  const primeiraOperacaoNaInstancia = consumirPrimeiraOperacaoFinanceira();
+  const medidasAutenticacao: MedidasAutenticacao = {};
   const inicioAutenticacao = performance.now();
-  const { db, uid, agora } = await autenticarRequisicao(authorization);
+  const { db, uid, agora } = await autenticarRequisicao(authorization, medidasAutenticacao);
   const autenticacaoMs = performance.now() - inicioAutenticacao;
   if (contaFila !== uid) throw new ErroServico(403, 'A sessão pertence a outra conta.', 'conta-divergente');
   const inicioTransacao = performance.now();
@@ -325,10 +374,12 @@ export async function gravarFinanceiroReal(authorization: string | undefined, co
       medidas.processamentoMs += Math.max(0, performance.now() - inicioProcessamento - (medidas.leituraMs - leituraInicial));
     }
   });
-  relatarDesempenho('gravacao-financeira', autenticacaoMs, inicioTransacao, true, execucoesTransacao, medidas);
+  relatarDesempenho('gravacao-financeira', autenticacaoMs, inicioTransacao, true,
+    execucoesTransacao, medidas, medidasAutenticacao, primeiraOperacaoNaInstancia);
   return recibo;
   } catch (erro) {
-    relatarDesempenho('gravacao-financeira', autenticacaoMs, inicioTransacao, false, execucoesTransacao, medidas);
+    relatarDesempenho('gravacao-financeira', autenticacaoMs, inicioTransacao, false,
+      execucoesTransacao, medidas, medidasAutenticacao, primeiraOperacaoNaInstancia);
     throw erro;
   }
 }

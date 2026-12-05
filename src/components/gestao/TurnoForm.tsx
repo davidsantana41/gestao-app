@@ -24,7 +24,7 @@ function reduzir(form: TurnoFormulario, acao: Acao): TurnoFormulario {
 export default function TurnoForm({ dados, original, onSalvar, onCancelar, onComando, onDiagnostico, bloquearEnvio, bloqueioDiagnostico }: {
   dados: DadosPersistidos; original?: Lancamento; onSalvar: (item: Lancamento, base: DadosPersistidos) => void; onCancelar: () => void;
   onComando?: (form: TurnoFormulario, base: DadosPersistidos, tentativa: string) => Promise<boolean>;
-  onDiagnostico?: (tentativa: string, etapa: string) => Promise<void>;
+  onDiagnostico?: (tentativa: string, etapa: string, duracaoMs?: number) => Promise<void>;
   bloquearEnvio?: boolean; bloqueioDiagnostico?: string;
 }) {
   const [rascunho, dispatch] = useReducer(reduzir, undefined, () => novoFormulario(dados.reservasDiarias, original));
@@ -54,13 +54,14 @@ export default function TurnoForm({ dados, original, onSalvar, onCancelar, onCom
     if (idsDuplicados.size) void diagnosticoRef.current?.(crypto.randomUUID(), 'blocked-duplicate-identifiers').catch(() => {});
   }, [idsDuplicados.size]);
   const campo = (nome: Exclude<keyof TurnoFormulario, 'reservas'>, valor: string) => dispatch({ tipo: 'campo', campo: nome, valor });
-  const registrarEtapa = (etapa: string) => {
+  const registrarEtapa = (etapa: string, duracaoMs?: number) => {
     if (!onDiagnostico) return;
     const tentativa = tentativaAtual.current ??= crypto.randomUUID();
-    void onDiagnostico(tentativa, etapa).catch(() => {});
+    void onDiagnostico(tentativa, etapa, duracaoMs).catch(() => {});
   };
   const salvar = async (event: React.FormEvent) => {
     event.preventDefault();
+    const inicioValidacaoLocal = performance.now();
     if (processamentoAtivo.current || processando) { registrarEtapa('blocked'); return; }
     tentativaAtual.current ??= crypto.randomUUID();
     registrarEtapa('submit');
@@ -78,7 +79,7 @@ export default function TurnoForm({ dados, original, onSalvar, onCancelar, onCom
     if (onComando) {
       processamentoAtivo.current = true;
       setProcessando(true);
-      registrarEtapa('request-start');
+      registrarEtapa('request-start', Math.round(performance.now() - inicioValidacaoLocal));
       try {
         const confirmado = await onComando(form, original ? base : baseComando.current ?? dados, tentativaAtual.current!);
         if (!confirmado) registrarEtapa('operation-unconfirmed');

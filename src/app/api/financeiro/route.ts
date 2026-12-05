@@ -4,6 +4,8 @@ import { createHash, randomUUID } from 'node:crypto';
 
 export const runtime = 'nodejs';
 
+const uuidRequisicao = /^[0-9a-f]{8}-[0-9a-f]{4}-4[0-9a-f]{3}-[89ab][0-9a-f]{3}-[0-9a-f]{12}$/i;
+
 const responder = (dados: unknown, status = 200) => Response.json(dados, {
   status, headers: { 'Cache-Control': 'no-store' },
 });
@@ -52,8 +54,15 @@ export async function GET(req: Request) {
     const operacaoId = params.get('operacaoId');
     if (operacaoId) return responder(await consultarOperacaoFinanceiraReal(req.headers.get('authorization') ?? undefined,
       req.headers.get('x-appcar-conta-fila'), params.get('espaco') ?? '', operacaoId));
+    const requestId = req.headers.get('x-appcar-request-id') ?? undefined;
+    const authStateMsRaw = req.headers.get('x-appcar-auth-state-ms');
+    const authStateMs = authStateMsRaw && /^\d{1,6}$/.test(authStateMsRaw) ? Number(authStateMsRaw) : undefined;
+    const metricasCliente = {
+      ...(requestId && uuidRequisicao.test(requestId) && { requestId }),
+      ...(authStateMs !== undefined && Number.isSafeInteger(authStateMs) && authStateMs <= 120_000 && { authStateMs }),
+    };
     return responder(await consultarFinanceiroReal(req.headers.get('authorization') ?? undefined,
-      params.get('titular'), params.get('destino') === '1'));
+      params.get('titular'), params.get('destino') === '1', metricasCliente));
   } catch (erro) { return falha(erro); }
 }
 
